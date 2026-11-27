@@ -9,13 +9,20 @@ import {
   query,
   where,
   limit,
-  onSnapshot,
   serverTimestamp,
   Timestamp
+} from 'firebase/firestore/lite';
+import {
+  collection as realtimeCollection,
+  doc as realtimeDoc,
+  query as realtimeQuery,
+  where as realtimeWhere,
+  onSnapshot
 } from 'firebase/firestore';
 import {
   auth,
-  db,
+  dbLite as db,
+  db as realtimeDb,
   handleFirestoreError,
   OperationType,
   ADMIN_EMAIL,
@@ -77,8 +84,34 @@ function clampString(val: unknown, max: number): string {
 
 function safeInt(val: unknown, fallback: number, min: number, max: number): number {
   const n = Number(val);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(min, Math.min(max, Math.round(n)));
+  if (!Number.isFinite(n)) return fallback === 0 ? 0 : fallback;
+  const clamped = Math.max(min, Math.min(max, Math.round(n)));
+  // Normalize IEEE-754 -0 to +0: Firestore serializes -0 as doubleValue (-0.0), which fails `is int` security rules!
+  return clamped === 0 ? 0 : clamped;
+}
+
+function toIsoDateString(val: unknown): string {
+  try {
+    if (val instanceof Timestamp) return val.toDate().toISOString().split('T')[0];
+    if (val && typeof (val as any).toDate === 'function') {
+      return (val as any).toDate().toISOString().split('T')[0];
+    }
+  } catch {
+    // fallback
+  }
+  return new Date().toISOString().split('T')[0];
+}
+
+function toIsoTimestampString(val: unknown): string {
+  try {
+    if (val instanceof Timestamp) return val.toDate().toISOString();
+    if (val && typeof (val as any).toDate === 'function') {
+      return (val as any).toDate().toISOString();
+    }
+  } catch {
+    // fallback
+  }
+  return new Date().toISOString();
 }
 
 function isFormattedFirestoreError(error: unknown): boolean {
@@ -263,11 +296,37 @@ export async function deleteFolderFromFirestore(folderId: string): Promise<void>
   }
 }
 
+const inFlightExamSyncs = new Map<string, Promise<ExamSyncResult>>();
+
 export async function syncExamAndQuestionsToFirestore(
   exam: Exam,
   questionsList: Question[]
 ): Promise<ExamSyncResult> {
   const fallbackId = sanitizeFirestoreId(exam.id, 'exam');
+  if (!isVerifiedAdminSignedIn() || !auth.currentUser) {
+    return { examId: fallbackId, syncedCount: 0, totalCount: 0, failedCount: 0 };
+  }
+
+  // Serialize overlapping syncs for the same examId so Attach + Share modal never race on setDoc/updateDoc
+  const prevInFlight = inFlightExamSyncs.get(fallbackId);
+  const runPromise = (prevInFlight ? prevInFlight.catch(() => null) : Promise.resolve(null)).then(() =>
+    executeExamAndQuestionsSync(exam, questionsList, fallbackId)
+  );
+  inFlightExamSyncs.set(fallbackId, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    if (inFlightExamSyncs.get(fallbackId) === runPromise) {
+      inFlightExamSyncs.delete(fallbackId);
+    }
+  }
+}
+
+async function executeExamAndQuestionsSync(
+  exam: Exam,
+  questionsList: Question[],
+  fallbackId: string
+): Promise<ExamSyncResult> {
   if (!isVerifiedAdminSignedIn() || !auth.currentUser) {
     return { examId: fallbackId, syncedCount: 0, totalCount: 0, failedCount: 0 };
   }
@@ -544,10 +603,7 @@ export async function deleteExamFromFirestore(examId: string): Promise<void> {
 }
 
 function docToExam(data: Record<string, any>, examQuestions: Question[], fallbackDocId?: string): Exam {
-  const createdStr =
-    data.createdAt instanceof Timestamp
-      ? data.createdAt.toDate().toISOString().split('T')[0]
-      : new Date().toISOString().split('T')[0];
+  const createdStr = toIsoDateString(data.createdAt);
 
   const shareOrigin = typeof window !== 'undefined' ? window.location.origin : '';
   const resolvedId = data.id || fallbackDocId || 'exam';
@@ -593,10 +649,7 @@ function docToExam(data: Record<string, any>, examQuestions: Question[], fallbac
 }
 
 function docToQuestion(data: Record<string, any>): Question {
-  const createdStr =
-    data.createdAt instanceof Timestamp
-      ? data.createdAt.toDate().toISOString().split('T')[0]
-      : new Date().toISOString().split('T')[0];
+  const createdStr = toIsoDateString(data.createdAt);
 
   const normPath = normalizeQuestionImageUrl(data.questionImagePath) || undefined;
   const resolvedImg =
@@ -750,16 +803,43 @@ export async function fetchExamWithQuestionsFromFirestore(examCodeOrId: string):
 
     const targetExamDocId = matchedDocId || examData.id;
 
-    // Fetch public questions from subcollection (single-field index query)
-    const qsQuery = isVerifiedAdminSignedIn()
-      ? collection(db, 'exams', targetExamDocId, 'questions')
-      : query(collection(db, 'exams', targetExamDocId, 'questions'), where('isPublic', '==', true));
+    // Fetch public questions from subcollection (single-field index query via REST dbLite)
+    let loadedQs: Question[] = [];
+    try {
+      const qsQuery = isVerifiedAdminSignedIn()
+        ? collection(db, 'exams', targetExamDocId, 'questions')
+        : query(collection(db, 'exams', targetExamDocId, 'questions'), where('isPublic', '==', true));
 
-    const qsSnap = await getDocs(qsQuery);
-    const loadedQs = qsSnap.docs
-      .map(d => ({ order: Number(d.data().orderIndex ?? 0), q: docToQuestion(d.data()) }))
-      .sort((a, b) => a.order - b.order)
-      .map(item => item.q);
+      const qsSnap = await getDocs(qsQuery);
+      loadedQs = qsSnap.docs
+        .map(d => ({ order: Number(d.data().orderIndex ?? 0), q: docToQuestion(d.data()) }))
+        .sort((a, b) => a.order - b.order)
+        .map(item => item.q);
+    } catch (subErr) {
+      console.warn('Firestore questions subcollection list query failed, attempting direct ID fallback:', subErr);
+    }
+
+    // Fallback: if subcollection list returned 0 docs but exam.questionIds has IDs, fetch each doc directly
+    if (loadedQs.length === 0 && Array.isArray(examData.questionIds) && examData.questionIds.length > 0) {
+      const ids: string[] = examData.questionIds
+        .filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
+        .slice(0, 200);
+      const fetched: Array<{ order: number; q: Question }> = [];
+      const CHUNK = 10;
+      for (let i = 0; i < ids.length; i += CHUNK) {
+        const slice = ids.slice(i, i + CHUNK);
+        const snaps = await Promise.allSettled(
+          slice.map(qId => getDoc(doc(db, 'exams', targetExamDocId, 'questions', sanitizeFirestoreId(qId, 'q'))))
+        );
+        snaps.forEach((res, offset) => {
+          if (res.status === 'fulfilled' && res.value.exists()) {
+            const d = res.value.data();
+            fetched.push({ order: Number(d.orderIndex ?? i + offset), q: docToQuestion(d) });
+          }
+        });
+      }
+      loadedQs = fetched.sort((a, b) => a.order - b.order).map(item => item.q);
+    }
 
     return docToExam(examData, loadedQs, targetExamDocId);
   } catch (error) {
@@ -1151,7 +1231,7 @@ export function subscribePublicPortalChanges(handlers: PublicPortalSnapshotHandl
   try {
     unsubs.push(
       onSnapshot(
-        doc(db, 'portal_settings', 'main'),
+        realtimeDoc(realtimeDb, 'portal_settings', 'main'),
         snap => {
           if (!snap.exists()) return;
           const data = snap.data();
@@ -1174,7 +1254,10 @@ export function subscribePublicPortalChanges(handlers: PublicPortalSnapshotHandl
   }
 
   try {
-    const catalogQuery = query(collection(db, 'portal_catalog'), where('isPublic', '==', true));
+    const catalogQuery = realtimeQuery(
+      realtimeCollection(realtimeDb, 'portal_catalog'),
+      realtimeWhere('isPublic', '==', true)
+    );
     unsubs.push(
       onSnapshot(
         catalogQuery,
@@ -1198,7 +1281,10 @@ export function subscribePublicPortalChanges(handlers: PublicPortalSnapshotHandl
 
   if (handlers.onPublicExamsChange) {
     try {
-      const publicExamsQuery = query(collection(db, 'exams'), where('isPublic', '==', true));
+      const publicExamsQuery = realtimeQuery(
+        realtimeCollection(realtimeDb, 'exams'),
+        realtimeWhere('isPublic', '==', true)
+      );
       unsubs.push(
         onSnapshot(
           publicExamsQuery,
@@ -1268,10 +1354,7 @@ export async function fetchAdminCloudState(): Promise<{
         targetClass: data.targetClass || '11th',
         color: data.color || 'blue',
         examCount: Number(data.examCount) || 0,
-        createdAt:
-          data.createdAt instanceof Timestamp
-            ? data.createdAt.toDate().toISOString().split('T')[0]
-            : new Date().toISOString().split('T')[0]
+        createdAt: toIsoDateString(data.createdAt)
       };
     });
 
@@ -1289,10 +1372,7 @@ export async function fetchAdminCloudState(): Promise<{
 
     const registrations: User[] = regsSnap.docs.map(d => {
       const data = d.data();
-      const joinedDate =
-        data.submittedAt instanceof Timestamp
-          ? data.submittedAt.toDate().toISOString().split('T')[0]
-          : new Date().toISOString().split('T')[0];
+      const joinedDate = toIsoDateString(data.submittedAt);
       return {
         id: data.id,
         name: data.name,
@@ -1313,10 +1393,7 @@ export async function fetchAdminCloudState(): Promise<{
 
     const attempts: ExamAttempt[] = attemptsSnap.docs.map(d => {
       const data = d.data();
-      const submittedAt =
-        data.submittedAt instanceof Timestamp
-          ? data.submittedAt.toDate().toISOString()
-          : new Date().toISOString();
+      const submittedAt = toIsoTimestampString(data.submittedAt);
       return {
         id: data.id,
         examId: data.examId,

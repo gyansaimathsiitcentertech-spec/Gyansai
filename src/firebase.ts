@@ -12,6 +12,10 @@ import {
   getDocFromServer,
   type Firestore
 } from 'firebase/firestore';
+import {
+  getFirestore as getFirestoreLite,
+  type Firestore as FirestoreLite
+} from 'firebase/firestore/lite';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const env = (import.meta as any).env || {};
@@ -47,6 +51,11 @@ function createFirestoreInstance(): Firestore {
 }
 
 export const db = createFirestoreInstance();
+// Pure HTTPS REST client (never opens /Listen/channel or /Write/channel streams that Brave Shields / AdBlock block)
+export const dbLite: FirestoreLite = getFirestoreLite(
+  app,
+  resolvedFirebaseConfig.firestoreDatabaseId || '(default)'
+);
 export const auth = getAuth(app);
 setPersistence(auth, browserLocalPersistence).catch(() => {});
 export const googleProvider = new GoogleAuthProvider();

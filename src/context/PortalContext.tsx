@@ -320,13 +320,15 @@ function stripHeavyDataUrlsForQuota<T>(key: string, value: T): T {
     if (!q || typeof q !== 'object') return q;
     const normPath = normalizeQuestionImageUrl(q.questionImagePath) || undefined;
     const rawImg = normalizeQuestionImageUrl(q.questionImageUrl) || normalizeQuestionImageUrl(q.imageUrl);
-    const keepUrl = rawImg && (!rawImg.startsWith('data:') || rawImg.length <= 64000)
+    // Strip heavy inline base64 DataURLs (>24KB) from localStorage fallback so all question IDs & metadata persist reliably;
+    // full-resolution base64 images remain persisted in IndexedDB and Firestore.
+    const keepUrl = rawImg && (!rawImg.startsWith('data:') || rawImg.length <= 24000)
       ? rawImg
-      : (normPath || rawImg);
+      : (normPath || undefined);
     return {
       ...q,
       questionType: resolveQuestionType({ ...q, questionImageUrl: keepUrl || rawImg, questionImagePath: normPath }),
-      questionImageUrl: keepUrl || undefined,
+      questionImageUrl: keepUrl,
       imageUrl: undefined,
       questionImagePath: normPath
     };
@@ -890,10 +892,11 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           const existingCloudFolderIds = new Set(
             (cloudState?.folders || []).map(f => sanitizeFirestoreId(f.id, 'folder').toLowerCase())
           );
-          const existingCloudExamKeys = new Set<string>();
+          const existingCloudExamQCounts = new Map<string, number>();
           (cloudState?.exams || []).forEach(ce => {
-            if (ce.id) existingCloudExamKeys.add(sanitizeFirestoreId(ce.id, 'exam').toLowerCase());
-            if (ce.code) existingCloudExamKeys.add(ce.code.toLowerCase().trim());
+            const count = ce.questions?.length || 0;
+            if (ce.id) existingCloudExamQCounts.set(sanitizeFirestoreId(ce.id, 'exam').toLowerCase(), count);
+            if (ce.code) existingCloudExamQCounts.set(ce.code.toLowerCase().trim(), count);
           });
 
           let abortedBgSync = false;
@@ -916,11 +919,16 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             for (const ex of examsRef.current) {
               const safeExamKey = sanitizeFirestoreId(ex.id, 'exam').toLowerCase();
               const codeKey = (ex.code || '').toLowerCase().trim();
-              if (existingCloudExamKeys.has(safeExamKey) || (codeKey && existingCloudExamKeys.has(codeKey))) {
+              const resolvedQs = resolveExamQuestions(ex, questionsRef.current);
+              const cloudCount =
+                existingCloudExamQCounts.get(safeExamKey) ??
+                (codeKey ? existingCloudExamQCounts.get(codeKey) : undefined);
+              // Skip if already in cloud with questions (or if local also has 0 questions);
+              // auto-heal if missing from cloud OR if cloud has 0 questions while local has assigned questions!
+              if (cloudCount !== undefined && (cloudCount > 0 || resolvedQs.length === 0)) {
                 continue;
               }
               try {
-                const resolvedQs = resolveExamQuestions(ex, questionsRef.current);
                 await syncExamAndQuestionsToFirestore({ ...ex, questions: resolvedQs }, questionsRef.current);
               } catch (err) {
                 const info = classifyFirestoreSyncError(err);
@@ -960,12 +968,16 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         // Helper to fetch and merge remote exam from BOTH Firestore + /api/sync-exam
         const hydrateRemoteExam = async (lookupKey: string): Promise<Exam | null> => {
           try {
+            const apiPromise = isLocalBackendApiAvailable()
+              ? fetch(`/api/sync-exam?code=${encodeURIComponent(lookupKey)}`).then(async res => {
+                  const json = await safeParseJsonResponse(res);
+                  return json && json.success && json.data ? (json.data as Exam) : null;
+                })
+              : Promise.resolve(null);
+
             const [cloudResult, apiResult] = await Promise.allSettled([
               fetchExamWithQuestionsFromFirestore(lookupKey),
-              fetch(`/api/sync-exam?code=${encodeURIComponent(lookupKey)}`).then(async res => {
-                const json = await safeParseJsonResponse(res);
-                return json && json.success && json.data ? (json.data as Exam) : null;
-              })
+              apiPromise
             ]);
 
             const cloudExam = cloudResult.status === 'fulfilled' ? cloudResult.value : null;
@@ -1223,13 +1235,44 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
 
         if (examParam) {
-          const remoteExam = await hydrateRemoteExam(examParam);
+          const [remoteExam, idbExamsRaw, idbQuestionsRaw] = await Promise.all([
+            hydrateRemoteExam(examParam),
+            loadFromIndexedDb<Exam[]>('exams').catch(() => null),
+            loadFromIndexedDb<Question[]>('questions').catch(() => null)
+          ]);
+
+          const idbExams = Array.isArray(idbExamsRaw) ? filterDeleted('exams', idbExamsRaw) : [];
+          const idbQuestions = Array.isArray(idbQuestionsRaw) ? filterDeleted('questions', idbQuestionsRaw) : [];
+          const latestQuestions = (() => {
+            const qMap = new Map((questionsRef.current.length > 0 ? questionsRef.current : currentQuestions).map(q => [q.id, q]));
+            idbQuestions.forEach(iq => {
+              if (iq?.id) qMap.set(iq.id, mergeQuestionRecord(iq, qMap.get(iq.id)));
+            });
+            return Array.from(qMap.values());
+          })();
+          if (idbQuestions.length > 0) {
+            questionsRef.current = latestQuestions;
+            setQuestions(latestQuestions);
+          }
+
           const latestExams = examsRef.current.length > 0 ? examsRef.current : currentExams;
-          const latestQuestions = questionsRef.current.length > 0 ? questionsRef.current : currentQuestions;
-          const foundLocal = latestExams.find(
-            e => e.id.toLowerCase() === examParam!.toLowerCase() ||
-                 e.code.toLowerCase() === examParam!.toLowerCase()
-          );
+          const matchInList = (list: Exam[]) =>
+            list.find(
+              e => e.id.toLowerCase() === examParam!.toLowerCase() ||
+                   e.code.toLowerCase() === examParam!.toLowerCase()
+            );
+          const idbLocalMatch = matchInList(idbExams);
+          const stateLocalMatch = matchInList(latestExams);
+          const foundLocal = idbLocalMatch && stateLocalMatch
+            ? {
+                ...stateLocalMatch,
+                ...idbLocalMatch,
+                questions: mergeQuestionArrays(idbLocalMatch.questions, stateLocalMatch.questions) || idbLocalMatch.questions || stateLocalMatch.questions,
+                sections: (idbLocalMatch.sections && idbLocalMatch.sections.some(s => (s.questionIds || []).length > 0))
+                  ? idbLocalMatch.sections
+                  : stateLocalMatch.sections
+              }
+            : (idbLocalMatch || stateLocalMatch);
 
           const urlCls = urlParams.get('cls');
           const urlCat = urlParams.get('cat');
@@ -1238,18 +1281,24 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           const urlQ = urlParams.get('q');
 
           if (remoteExam) {
+            const combinedRemoteQuestions =
+              mergeQuestionArrays(remoteExam.questions, foundLocal?.questions) ||
+              remoteExam.questions ||
+              foundLocal?.questions ||
+              [];
+
             console.log('[EXAM IDENTIFIER] Remote teacher exam retrieved:', {
               id: remoteExam.id,
               code: remoteExam.code,
               title: remoteExam.title,
               targetClass: remoteExam.targetClass,
-              questionsCount: remoteExam.questions?.length || 0
+              questionsCount: combinedRemoteQuestions.length
             });
 
             setActiveExamIdForShare(null);
-            if (remoteExam.questions && remoteExam.questions.length > 0) {
+            if (combinedRemoteQuestions.length > 0) {
               const map = new Map(questionsRef.current.map(q => [q.id, q]));
-              remoteExam.questions.forEach((q: Question) => {
+              combinedRemoteQuestions.forEach((q: Question) => {
                 if (q && q.id) map.set(q.id, mergeQuestionRecord(q, map.get(q.id)));
               });
               const updatedQs = Array.from(map.values());
@@ -1257,6 +1306,13 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               saveToStorage('questions', updatedQs);
               setQuestions(updatedQs);
             }
+
+            const mergedSections =
+              remoteExam.sections && remoteExam.sections.some(s => (s.questionIds || []).length > 0)
+                ? remoteExam.sections
+                : foundLocal?.sections && foundLocal.sections.some(s => (s.questionIds || []).length > 0)
+                ? foundLocal.sections
+                : remoteExam.sections;
 
             const updatedExamsList = [...examsRef.current];
             const idx = updatedExamsList.findIndex(
@@ -1268,10 +1324,18 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               updatedExamsList[idx] = {
                 ...existing,
                 ...remoteExam,
-                questions: mergeQuestionArrays(remoteExam.questions, existing.questions)
+                questions: mergeQuestionArrays(combinedRemoteQuestions, existing.questions) || combinedRemoteQuestions,
+                sections:
+                  mergedSections && mergedSections.some(s => (s.questionIds || []).length > 0)
+                    ? mergedSections
+                    : existing.sections
               };
             } else {
-              updatedExamsList.unshift(remoteExam);
+              updatedExamsList.unshift({
+                ...remoteExam,
+                questions: combinedRemoteQuestions,
+                sections: mergedSections
+              });
             }
             examsRef.current = updatedExamsList;
             saveToStorage('exams', updatedExamsList);
@@ -1290,34 +1354,50 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           }
 
           if (foundLocal) {
-            const hasExistingQuestions = Array.isArray(foundLocal.questions) && foundLocal.questions.length > 0;
-            if (urlCls || urlTitle || (urlQ && !hasExistingQuestions)) {
-              setExams(prev => prev.map(e => {
-                if (e.id === foundLocal.id) {
-                  const updated: Exam = { ...e };
-                  if (urlCls) updated.targetClass = urlCls;
-                  if (urlCat) updated.examCategory = urlCat;
-                  if (urlTitle) updated.title = decodeURIComponent(urlTitle);
-                  if (urlDur) updated.durationMinutes = urlDur;
-                  if (urlQ && !hasExistingQuestions) {
-                    const qIds = urlQ.split(',').filter(Boolean);
-                    const matchedQs = qIds.map(id => latestQuestions.find(q => q.id === id || q.code === id)).filter(Boolean) as Question[];
-                    if (matchedQs.length > 0) {
-                      updated.questions = matchedQs;
-                      updated.sections = [{
-                        id: 'sec-1',
-                        name: `Mathematics Section (Class ${urlCls || e.targetClass || '11th'})`,
-                        subject: 'Mathematics',
-                        questionIds: matchedQs.map(q => q.id)
-                      }];
-                      updated.totalMarks = matchedQs.length * (e.positiveMarks || 4);
-                    }
-                  }
-                  return updated;
-                }
-                return e;
-              }));
+            const resolvedLocal: Exam = { ...foundLocal };
+            const hasExistingQuestions = Array.isArray(resolvedLocal.questions) && resolvedLocal.questions.length > 0;
+            if (urlCls) resolvedLocal.targetClass = urlCls;
+            if (urlCat) resolvedLocal.examCategory = urlCat;
+            if (urlTitle) resolvedLocal.title = decodeURIComponent(urlTitle);
+            if (urlDur) resolvedLocal.durationMinutes = urlDur;
+            if (urlQ && !hasExistingQuestions) {
+              const qIds = urlQ.split(',').filter(Boolean);
+              const matchedQs = qIds.map(id => latestQuestions.find(q => q.id === id || q.code === id)).filter(Boolean) as Question[];
+              if (matchedQs.length > 0) {
+                resolvedLocal.questions = matchedQs;
+                resolvedLocal.sections = [{
+                  id: 'sec-1',
+                  name: `Mathematics Section (Class ${urlCls || resolvedLocal.targetClass || '11th'})`,
+                  subject: 'Mathematics',
+                  questionIds: matchedQs.map(q => q.id)
+                }];
+                resolvedLocal.totalMarks = matchedQs.length * (resolvedLocal.positiveMarks || 4);
+              }
             }
+
+            setExams(prev => {
+              const next = [...prev];
+              const idx = next.findIndex(
+                e => e.id.toLowerCase() === resolvedLocal.id.toLowerCase() ||
+                     e.code.toLowerCase() === resolvedLocal.code.toLowerCase()
+              );
+              if (idx >= 0) {
+                const existing = next[idx];
+                next[idx] = {
+                  ...existing,
+                  ...resolvedLocal,
+                  questions: mergeQuestionArrays(resolvedLocal.questions, existing.questions) || resolvedLocal.questions || existing.questions,
+                  sections:
+                    resolvedLocal.sections && resolvedLocal.sections.some(s => (s.questionIds || []).length > 0)
+                      ? resolvedLocal.sections
+                      : existing.sections
+                };
+              } else {
+                next.unshift(resolvedLocal);
+              }
+              examsRef.current = next;
+              return next;
+            });
 
             const inActiveExam =
               portalModeRef.current === 'taking_exam' ||
@@ -1528,35 +1608,36 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
     }).catch(() => {});
 
-    // 1. Sync remote students
-    fetch('/api/sync-student')
-      .then(res => safeParseJsonResponse(res))
-      .then(json => {
-        if (json && json.success && Array.isArray(json.data) && json.data.length > 0) {
-          setUsers(prev => {
-            const map = new Map(prev.map(u => [u.id, u]));
-            json.data.forEach((stu: User) => {
-              if (stu && stu.id && !getDeletedIds('users').has(stu.id)) {
-                map.set(stu.id, { ...stu, ...(map.get(stu.id) || {}) });
-              }
+    // 1. Sync remote students & exams from local Express backend ONLY when running on dev/node host
+    if (isLocalBackendApiAvailable()) {
+      fetch('/api/sync-student')
+        .then(res => safeParseJsonResponse(res))
+        .then(json => {
+          if (json && json.success && Array.isArray(json.data) && json.data.length > 0) {
+            setUsers(prev => {
+              const map = new Map(prev.map(u => [u.id, u]));
+              json.data.forEach((stu: User) => {
+                if (stu && stu.id && !getDeletedIds('users').has(stu.id)) {
+                  map.set(stu.id, { ...stu, ...(map.get(stu.id) || {}) });
+                }
+              });
+              const merged = Array.from(map.values());
+              saveToStorage('users', merged);
+              return merged;
             });
-            const merged = Array.from(map.values());
-            saveToStorage('users', merged);
-            return merged;
-          });
-        }
-      })
-      .catch(() => {});
+          }
+        })
+        .catch(() => {});
 
-    // 2. Sync remote exams from backend store
-    fetch('/api/sync-exam')
-      .then(res => safeParseJsonResponse(res))
-      .then(json => {
-        if (json && json.success && Array.isArray(json.data) && json.data.length > 0) {
-          mergeRemoteExamsAndQuestions(json.data);
-        }
-      })
-      .catch(() => {});
+      fetch('/api/sync-exam')
+        .then(res => safeParseJsonResponse(res))
+        .then(json => {
+          if (json && json.success && Array.isArray(json.data) && json.data.length > 0) {
+            mergeRemoteExamsAndQuestions(json.data);
+          }
+        })
+        .catch(() => {});
+    }
 
     // 3. Hydrate public exams from Firestore on portal views (skip on direct /?cbt= or /?exam= routes,
     // which already perform a targeted single-exam lookup and avoid burning quota on full-collection scans)
@@ -1698,12 +1779,13 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       questionImagePath: resolvedPath
     });
     const posMarks = qData.marks ?? qData.marksPositive ?? 4;
-    const negMarks =
+    const rawNeg =
       qData.negativeMarks !== undefined
-        ? qData.negativeMarks
+        ? Number(qData.negativeMarks)
         : qData.marksNegative !== undefined
-        ? qData.marksNegative
+        ? Number(qData.marksNegative)
         : -1;
+    const negMarks = !Number.isFinite(rawNeg) ? -1 : rawNeg === 0 ? 0 : rawNeg;
     return {
       ...qData,
       id: `q-${Date.now()}-${indexOffset}-${Math.random().toString(36).substring(2, 6)}`,
@@ -1951,7 +2033,8 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const mergedIds = Array.from(new Set([...existingSecIds, ...existingQs.map(item => item.id)]));
 
       const posMarks = e.positiveMarks || 4;
-      const negMarks = e.negativeMarks !== undefined ? (e.negativeMarks > 0 ? -e.negativeMarks : e.negativeMarks) : -1;
+      const rawNeg = e.negativeMarks !== undefined ? Number(e.negativeMarks) : -1;
+      const negMarks = !Number.isFinite(rawNeg) ? -1 : rawNeg === 0 ? 0 : (rawNeg > 0 ? -rawNeg : rawNeg);
 
       updatedTargetExam = {
         ...e,

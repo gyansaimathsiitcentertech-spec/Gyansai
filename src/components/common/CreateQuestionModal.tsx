@@ -202,7 +202,8 @@ export const CreateQuestionModal: React.FC = () => {
       ? 'MHT-CET'
       : 'JEE Mains';
     const posMarks = Number(marksPositive) || 4;
-    const negMarks = -Math.abs(Number(marksNegative) || 0);
+    const rawNeg = Number(marksNegative) || 0;
+    const negMarks = rawNeg === 0 ? 0 : -Math.abs(rawNeg);
     const resolvedTargetClass = selectedExam?.targetClass || (targetClass === 'MHT-CET' ? '12th' : targetClass);
 
     const createdQs = addQuestionsBatch(
@@ -290,7 +291,8 @@ export const CreateQuestionModal: React.FC = () => {
       : 'JEE Mains';
     const finalCorrectAnswer = questionType === 'Numerical Value' ? numericalAnswer.trim() : correctAnswer;
     const posMarks = Number(marksPositive) || 4;
-    const negMarks = -Math.abs(Number(marksNegative) || 0);
+    const rawNeg = Number(marksNegative) || 0;
+    const negMarks = rawNeg === 0 ? 0 : -Math.abs(rawNeg);
     const resolvedQType: 'image' | 'text' = uploadedImage ? 'image' : 'text';
 
     const newQData: Omit<Question, 'id' | 'createdAt'> = {
