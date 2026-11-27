@@ -1,17 +1,114 @@
 // Vercel Serverless Function: /api/cloud-sync
-// Free-tier Supabase PostgreSQL + Storage backend proxy with Firebase Admin ID Token verification.
+// Zero-import, self-contained Node ESM/CJS compatible Supabase PostgreSQL + Storage proxy
+// with cryptographic Firebase Admin ID Token verification (Web Crypto + Google JWKS).
 // Keeps SUPABASE_SERVICE_ROLE_KEY strictly on the server (never exposed to browsers).
 
-import { applyCorsHeaders, stripDangerousKeys } from './_cors';
-import firebaseConfig from '../firebase-applet-config.json';
-
 const DEFAULT_ADMIN_EMAIL = 'gyansaimathsiitcentertech@gmail.com';
+const DEFAULT_FIREBASE_PROJECT_ID = 'gen-lang-client-0684384776';
+const FIREBASE_JWKS_URL = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 const STORAGE_BUCKET = 'exam-images';
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024; // 2 MB per question image
+const DEFAULT_ALLOWED_HEADERS = 'Content-Type, Authorization, X-Requested-With, Accept';
+const DEFAULT_ALLOWED_METHODS = 'GET, POST, OPTIONS';
+
+let cachedJwks: { keys: Record<string, any>[]; fetchedAt: number } | null = null;
 
 function getEnv(key: string): string {
   const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
   return (proc?.env?.[key] || '').trim();
+}
+
+function getRequestHost(req: any): string {
+  const fwdHost = req?.headers?.['x-forwarded-host'] || req?.headers?.host || '';
+  return String(Array.isArray(fwdHost) ? fwdHost[0] : fwdHost)
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+}
+
+function isTrustedOrigin(origin: string | undefined, req: any): boolean {
+  if (!origin) return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+
+  const originHost = parsed.host.toLowerCase();
+  const originHostname = parsed.hostname.toLowerCase();
+  const reqHost = getRequestHost(req);
+  if (reqHost && originHost === reqHost) return true;
+  if (originHostname === 'localhost' || originHostname === '127.0.0.1') return true;
+
+  const knownPortalHosts = [
+    'gyansaipp.vercel.app',
+    'ais-dev-f7jpkmgt4fqk7n2ogmc4x2-740969633609.asia-southeast1.run.app',
+    'ais-pre-f7jpkmgt4fqk7n2ogmc4x2-740969633609.asia-southeast1.run.app'
+  ];
+  if (parsed.protocol === 'https:' && knownPortalHosts.includes(originHostname)) return true;
+
+  const configured = [getEnv('ALLOWED_ORIGINS'), getEnv('APP_URL')]
+    .filter(Boolean)
+    .join(',')
+    .split(',')
+    .map(item => item.trim().replace(/\/+$/, '').toLowerCase())
+    .filter(Boolean);
+  return configured.includes(origin.trim().replace(/\/+$/, '').toLowerCase());
+}
+
+function applyCorsHeaders(
+  req: any,
+  res: any,
+  options: { methods?: string; resourcePolicy?: 'same-origin' | 'same-site' | 'cross-origin' } = {}
+): boolean {
+  const methods = options.methods || DEFAULT_ALLOWED_METHODS;
+  const resourcePolicy = options.resourcePolicy || 'same-site';
+  const rawOrigin = req?.headers?.origin;
+  const origin = Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin;
+  const trusted = isTrustedOrigin(origin, req);
+
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store, max-age=0');
+  res.setHeader('Cross-Origin-Resource-Policy', resourcePolicy);
+  res.setHeader('Vary', 'Origin');
+
+  if (origin && trusted) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  }
+  res.setHeader('Access-Control-Allow-Methods', methods);
+  res.setHeader('Access-Control-Allow-Headers', DEFAULT_ALLOWED_HEADERS);
+  res.setHeader('Access-Control-Max-Age', '86400');
+
+  if (req.method === 'OPTIONS') {
+    if (origin && !trusted) {
+      res.status(403).json({ success: false, error: 'Origin not allowed' });
+      return true;
+    }
+    res.status(204).end();
+    return true;
+  }
+
+  if (origin && !trusted && req.method !== 'GET') {
+    res.status(403).json({ success: false, error: 'Cross-origin request blocked' });
+    return true;
+  }
+  return false;
+}
+
+function stripDangerousKeys(value: unknown, depth = 0): any {
+  if (depth > 8 || value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value.map(item => stripDangerousKeys(item, depth + 1));
+  }
+  const clean: Record<string, any> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    clean[k] = stripDangerousKeys(v, depth + 1);
+  }
+  return clean;
 }
 
 function getValidatedSupabaseConfig(): { url: string; serviceKey: string } | null {
@@ -74,8 +171,46 @@ function parseJsonBody(rawBody: unknown): Record<string, any> | null {
   return null;
 }
 
+function base64UrlToUint8Array(input: string): Uint8Array<ArrayBuffer> {
+  const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4);
+  const binary = atob(padded);
+  const buffer = new ArrayBuffer(binary.length);
+  const bytes = new Uint8Array(buffer);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function decodeBase64UrlJson(input: string): Record<string, any> | null {
+  try {
+    const bytes = base64UrlToUint8Array(input);
+    const text = new TextDecoder().decode(bytes);
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function getFirebaseJwks(forceRefresh = false): Promise<Record<string, any>[]> {
+  const now = Date.now();
+  if (!forceRefresh && cachedJwks && now - cachedJwks.fetchedAt < 3600_000) {
+    return cachedJwks.keys;
+  }
+  const res = await fetch(FIREBASE_JWKS_URL);
+  if (!res.ok) {
+    throw new Error('Failed to load Firebase public signing keys.');
+  }
+  const body = (await res.json()) as { keys?: Record<string, any>[] };
+  const keys = Array.isArray(body?.keys) ? body.keys : [];
+  cachedJwks = { keys, fetchedAt: now };
+  return keys;
+}
+
 /**
- * Verifies the Firebase Auth ID token sent by the Admin Console using Google Identity Toolkit.
+ * Cryptographically verifies the Firebase Auth ID token sent by the Admin Console
+ * against Google's official Firebase JWKS using Web Crypto (RSASSA-PKCS1-v1_5 + SHA-256).
  * Requires verified email matching the authorized institute admin account.
  */
 async function verifyAdminRequest(req: any): Promise<{ ok: true; uid: string; email: string } | { ok: false; error: string }> {
@@ -89,38 +224,71 @@ async function verifyAdminRequest(req: any): Promise<{ ok: true; uid: string; em
     return { ok: false, error: 'Invalid authentication token.' };
   }
 
-  const firebaseApiKey = getEnv('VITE_FIREBASE_API_KEY') || firebaseConfig.apiKey || '';
-  if (!firebaseApiKey) {
-    return { ok: false, error: 'Firebase API key not available for token verification.' };
+  const parts = idToken.split('.');
+  if (parts.length !== 3) {
+    return { ok: false, error: 'Malformed authentication token.' };
   }
 
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = decodeBase64UrlJson(headerB64);
+  const payload = decodeBase64UrlJson(payloadB64);
+  if (!header || !payload || header.alg !== 'RS256' || typeof header.kid !== 'string') {
+    return { ok: false, error: 'Invalid token header or algorithm.' };
+  }
+
+  const projectId = getEnv('FIREBASE_PROJECT_ID') || getEnv('VITE_FIREBASE_PROJECT_ID') || DEFAULT_FIREBASE_PROJECT_ID;
   const expectedAdmin = (
     getEnv('ADMIN_EMAIL') ||
     getEnv('VITE_FIREBASE_ADMIN_EMAIL') ||
     DEFAULT_ADMIN_EMAIL
   ).toLowerCase();
 
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+    return { ok: false, error: 'Admin session expired. Please refresh or reconnect Google Cloud Sync.' };
+  }
+  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
+    return { ok: false, error: 'Invalid token issue timestamp.' };
+  }
+  if (payload.aud !== projectId || payload.iss !== `https://securetoken.google.com/${projectId}`) {
+    return { ok: false, error: 'Token does not belong to this portal project.' };
+  }
+  if (typeof payload.sub !== 'string' || !payload.sub) {
+    return { ok: false, error: 'Invalid user identifier in token.' };
+  }
+  if (payload.email_verified !== true || typeof payload.email !== 'string') {
+    return { ok: false, error: 'Verified admin Google account required.' };
+  }
+  if (payload.email.toLowerCase() !== expectedAdmin) {
+    return { ok: false, error: 'Unauthorized account for admin cloud sync.' };
+  }
+
   try {
-    const verifyRes = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseApiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken })
-      }
+    let keys = await getFirebaseJwks(false);
+    let jwk = keys.find(k => k.kid === header.kid);
+    if (!jwk) {
+      keys = await getFirebaseJwks(true);
+      jwk = keys.find(k => k.kid === header.kid);
+    }
+    if (!jwk) {
+      return { ok: false, error: 'Unable to match token signing key.' };
+    }
+
+    const cryptoKey = await globalThis.crypto.subtle.importKey(
+      'jwk',
+      jwk,
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+      false,
+      ['verify']
     );
-    if (!verifyRes.ok) {
-      return { ok: false, error: 'Admin session token expired or invalid. Please sign in again.' };
+    const sigBytes = base64UrlToUint8Array(sigB64);
+    const dataBytes = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+    const valid = await globalThis.crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, sigBytes, dataBytes);
+    if (!valid) {
+      return { ok: false, error: 'Invalid admin token signature.' };
     }
-    const payload = (await verifyRes.json()) as { users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }> };
-    const user = payload?.users?.[0];
-    if (!user || !user.email || !user.emailVerified) {
-      return { ok: false, error: 'Verified admin Google account required.' };
-    }
-    if (user.email.toLowerCase() !== expectedAdmin) {
-      return { ok: false, error: 'Unauthorized account for admin cloud sync.' };
-    }
-    return { ok: true, uid: user.localId || 'admin', email: user.email };
+
+    return { ok: true, uid: payload.sub, email: payload.email };
   } catch {
     return { ok: false, error: 'Unable to verify admin credentials right now.' };
   }
