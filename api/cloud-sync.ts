@@ -16,7 +16,7 @@ function getEnv(key: string): string {
 
 function getValidatedSupabaseConfig(): { url: string; serviceKey: string } | null {
   const rawUrl = getEnv('SUPABASE_URL').replace(/\/+$/, '');
-  const serviceKey = getEnv('SUPABASE_SERVICE_ROLE_KEY');
+  const serviceKey = getEnv('SUPABASE_SERVICE_ROLE_KEY') || getEnv('SUPABASE_SECRET_KEY');
   if (!rawUrl || !serviceKey) return null;
 
   try {
@@ -126,22 +126,36 @@ async function verifyAdminRequest(req: any): Promise<{ ok: true; uid: string; em
   }
 }
 
+function isJwtLike(token: string): boolean {
+  return token.split('.').length === 3 && token.startsWith('eyJ');
+}
+
+function buildSupabaseHeaders(serviceKey: string, extra: Record<string, string> = {}): Record<string, string> {
+  const headers: Record<string, string> = {
+    apikey: serviceKey,
+    ...extra
+  };
+  // Legacy JWT service_role keys require Authorization: Bearer; new sb_secret_* keys MUST only use apikey header
+  if (isJwtLike(serviceKey)) {
+    headers.Authorization = `Bearer ${serviceKey}`;
+  }
+  return headers;
+}
+
 async function sbRest(
   cfg: { url: string; serviceKey: string },
   pathWithQuery: string,
   options: { method?: string; body?: unknown; prefer?: string } = {}
 ): Promise<Response> {
-  const headers: Record<string, string> = {
-    apikey: cfg.serviceKey,
-    Authorization: `Bearer ${cfg.serviceKey}`,
+  const extra: Record<string, string> = {
     'Content-Type': 'application/json'
   };
   if (options.prefer) {
-    headers.Prefer = options.prefer;
+    extra.Prefer = options.prefer;
   }
   return fetch(`${cfg.url}/rest/v1/${pathWithQuery}`, {
     method: options.method || 'GET',
-    headers,
+    headers: buildSupabaseHeaders(cfg.serviceKey, extra),
     ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {})
   });
 }
@@ -202,12 +216,10 @@ async function uploadImageDataUrlToStorage(
       `${cfg.url}/storage/v1/object/${STORAGE_BUCKET}/${objectPath}`,
       {
         method: 'POST',
-        headers: {
-          apikey: cfg.serviceKey,
-          Authorization: `Bearer ${cfg.serviceKey}`,
+        headers: buildSupabaseHeaders(cfg.serviceKey, {
           'Content-Type': mimeType,
           'x-upsert': 'true'
-        },
+        }),
         body: bytes
       }
     );
