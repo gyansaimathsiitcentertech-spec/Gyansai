@@ -56,6 +56,8 @@ export const CreateQuestionModal: React.FC = () => {
   const [bulkAnswerKeyInput, setBulkAnswerKeyInput] = useState('');
   const [isProcessingBulk, setIsProcessingBulk] = useState(false);
   const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
+  const [isSyncingBulkToCloud, setIsSyncingBulkToCloud] = useState(false);
+  const [cloudUploadProgress, setCloudUploadProgress] = useState<{ done: number; total: number } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const bulkInputRef = useRef<HTMLInputElement>(null);
@@ -189,9 +191,9 @@ export const CreateQuestionModal: React.FC = () => {
     showToast(`Applied ${parsed.length} answer key(s)!`);
   };
 
-  const handleSaveBulkAndFinish = (openShare: boolean) => {
-    if (bulkDrafts.length === 0) {
-      showToast('Please select at least one question image.', 'error');
+  const handleSaveBulkAndFinish = async (openShare: boolean) => {
+    if (bulkDrafts.length === 0 || isSyncingBulkToCloud) {
+      if (bulkDrafts.length === 0) showToast('Please select at least one question image.', 'error');
       return;
     }
     const effectiveFolderId = selectedExam?.folderId || selectedFolder?.id || activeTargetFolderIdForQuestion || undefined;
@@ -206,48 +208,57 @@ export const CreateQuestionModal: React.FC = () => {
     const negMarks = rawNeg === 0 ? 0 : -Math.abs(rawNeg);
     const resolvedTargetClass = selectedExam?.targetClass || (targetClass === 'MHT-CET' ? '12th' : targetClass);
 
-    const createdQs = addQuestionsBatch(
-      bulkDrafts.map((item, idx) => ({
-        examId: selectedExamId || undefined,
-        code: `MATH-Q${currentQIndex + idx}-${Date.now().toString().slice(-4)}`,
-        subject: 'Mathematics',
-        chapter: effectiveFolderName || `${resolvedExamTag} Practice`,
-        topic: item.topic || effectiveFolderName || `${resolvedExamTag} Practice`,
-        type: 'single_choice' as const,
-        questionType: 'image' as const,
-        difficulty: 'Moderate' as const,
-        tag: resolvedExamTag,
-        targetClass: resolvedTargetClass as any,
-        folderId: effectiveFolderId,
-        folderName: effectiveFolderName,
-        year: `[${new Date().getFullYear()}]`,
-        questionText: '',
-        questionImageUrl: item.imageUrl,
-        questionImagePath: item.imagePath,
-        imageUrl: item.imageUrl,
-        options: [
-          { id: 'opt-1', label: 'A', text: 'Option A' },
-          { id: 'opt-2', label: 'B', text: 'Option B' },
-          { id: 'opt-3', label: 'C', text: 'Option C' },
-          { id: 'opt-4', label: 'D', text: 'Option D' }
-        ],
-        correctAnswer: item.correctAnswer,
-        marks: posMarks,
-        negativeMarks: negMarks,
-        marksPositive: posMarks,
-        marksNegative: negMarks,
-        explanation: `Official answer key: Option ${item.correctAnswer}.`
-      }))
-    );
+    setIsSyncingBulkToCloud(true);
+    setCloudUploadProgress({ done: 0, total: bulkDrafts.length });
+    try {
+      const createdQs = addQuestionsBatch(
+        bulkDrafts.map((item, idx) => ({
+          examId: selectedExamId || undefined,
+          code: `MATH-Q${currentQIndex + idx}-${Date.now().toString().slice(-4)}`,
+          subject: 'Mathematics',
+          chapter: effectiveFolderName || `${resolvedExamTag} Practice`,
+          topic: item.topic || effectiveFolderName || `${resolvedExamTag} Practice`,
+          type: 'single_choice' as const,
+          questionType: 'image' as const,
+          difficulty: 'Moderate' as const,
+          tag: resolvedExamTag,
+          targetClass: resolvedTargetClass as any,
+          folderId: effectiveFolderId,
+          folderName: effectiveFolderName,
+          year: `[${new Date().getFullYear()}]`,
+          questionText: '',
+          questionImageUrl: item.imageUrl,
+          questionImagePath: item.imagePath,
+          imageUrl: item.imageUrl,
+          options: [
+            { id: 'opt-1', label: 'A', text: 'Option A' },
+            { id: 'opt-2', label: 'B', text: 'Option B' },
+            { id: 'opt-3', label: 'C', text: 'Option C' },
+            { id: 'opt-4', label: 'D', text: 'Option D' }
+          ],
+          correctAnswer: item.correctAnswer,
+          marks: posMarks,
+          negativeMarks: negMarks,
+          marksPositive: posMarks,
+          marksNegative: negMarks,
+          explanation: `Official answer key: Option ${item.correctAnswer}.`
+        }))
+      );
 
-    if (selectedExamId && createdQs.length > 0) {
-      attachQuestionsToExam(createdQs, selectedExamId);
+      if (selectedExamId && createdQs.length > 0) {
+        await attachQuestionsToExam(createdQs, selectedExamId, (done, total) => {
+          setCloudUploadProgress({ done, total });
+        });
+      }
+
+      setBulkDrafts([]);
+      setBulkAnswerKeyInput('');
+      setUploadMode('single');
+      finalizeModal(openShare);
+    } finally {
+      setIsSyncingBulkToCloud(false);
+      setCloudUploadProgress(null);
     }
-
-    setBulkDrafts([]);
-    setBulkAnswerKeyInput('');
-    setUploadMode('single');
-    finalizeModal(openShare);
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -616,26 +627,59 @@ export const CreateQuestionModal: React.FC = () => {
               </div>
             )}
 
+            {isSyncingBulkToCloud && cloudUploadProgress && (
+              <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 space-y-1.5">
+                <div className="flex items-center justify-between text-xs font-semibold text-[#002FA7]">
+                  <span className="flex items-center space-x-2">
+                    <span className="w-3.5 h-3.5 border-2 border-[#002FA7] border-t-transparent rounded-full animate-spin inline-block" />
+                    <span>Uploading images to Cloud Storage... please wait</span>
+                  </span>
+                  <span>
+                    {cloudUploadProgress.done} / {cloudUploadProgress.total}
+                  </span>
+                </div>
+                <div className="w-full h-1.5 bg-blue-100 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-[#002FA7] transition-all duration-300"
+                    style={{
+                      width: `${Math.max(
+                        6,
+                        Math.round((cloudUploadProgress.done / Math.max(1, cloudUploadProgress.total)) * 100)
+                      )}%`
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
             <div className="pt-3 border-t border-gray-200 flex flex-wrap items-center justify-end gap-2">
               {selectedExam && (
                 <button
                   type="button"
-                  disabled={bulkDrafts.length === 0 || isProcessingBulk}
+                  disabled={bulkDrafts.length === 0 || isProcessingBulk || isSyncingBulkToCloud}
                   onClick={() => handleSaveBulkAndFinish(true)}
                   className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-semibold text-xs rounded flex items-center space-x-1.5 cursor-pointer shadow-2xs transition"
                 >
                   <Share2 className="w-3.5 h-3.5" />
-                  <span>Attach All {bulkDrafts.length} &amp; Share Link</span>
+                  <span>
+                    {isSyncingBulkToCloud
+                      ? `Uploading ${cloudUploadProgress?.done ?? 0}/${cloudUploadProgress?.total ?? bulkDrafts.length}...`
+                      : `Attach All ${bulkDrafts.length} & Share Link`}
+                  </span>
                 </button>
               )}
               <button
                 type="button"
-                disabled={bulkDrafts.length === 0 || isProcessingBulk}
+                disabled={bulkDrafts.length === 0 || isProcessingBulk || isSyncingBulkToCloud}
                 onClick={() => handleSaveBulkAndFinish(false)}
                 className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 disabled:opacity-50 text-white font-semibold text-xs rounded flex items-center space-x-1.5 cursor-pointer shadow-2xs transition"
               >
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>Attach All {bulkDrafts.length} Images &amp; Sync</span>
+                <span>
+                  {isSyncingBulkToCloud
+                    ? `Syncing ${cloudUploadProgress?.done ?? 0}/${cloudUploadProgress?.total ?? bulkDrafts.length}...`
+                    : `Attach All ${bulkDrafts.length} Images & Sync`}
+                </span>
               </button>
             </div>
           </div>

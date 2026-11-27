@@ -71,11 +71,15 @@ function mergeQuestionRecord(incoming: Question, existing?: Question): Question 
     (incomingImg && !incomingImg.startsWith('data:') ? incomingImg : '') ||
     (existingImg && !existingImg.startsWith('data:') ? existingImg : '') ||
     undefined;
-  // Prefer incoming non-empty image, or inline DataURL from existing if same question only synced a path reference
+  // Prefer permanent https:// CDN image URLs (tiny & fast everywhere), then inline DataURLs, then any path
   const mergedImg =
-    (incomingImg && incomingImg.startsWith('data:'))
+    (incomingImg && incomingImg.startsWith('https://'))
       ? incomingImg
-      : (existingImg && existingImg.startsWith('data:') && (!incomingImg || incomingImg === mergedPath))
+      : (existingImg && existingImg.startsWith('https://'))
+      ? existingImg
+      : (incomingImg && incomingImg.startsWith('data:'))
+      ? incomingImg
+      : (existingImg && existingImg.startsWith('data:'))
       ? existingImg
       : (incomingImg || existingImg || mergedPath || undefined);
 
@@ -206,7 +210,11 @@ interface PortalContextType {
   addExam: (e: Omit<Exam, 'id' | 'createdAt'>) => Exam;
   updateExam: (id: string, data: Partial<Exam>) => void;
   attachQuestionToExam: (q: Question, examId: string) => void;
-  attachQuestionsToExam: (qs: Question[], examId: string) => void;
+  attachQuestionsToExam: (
+    qs: Question[],
+    examId: string,
+    onProgress?: (done: number, total: number) => void
+  ) => Promise<ExamSyncResult | null>;
   deleteExam: (id: string) => void;
 
   attempts: ExamAttempt[];
@@ -698,6 +706,89 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const foldersRef = useRef(folders);
   useEffect(() => { foldersRef.current = folders; }, [folders]);
 
+  const idbHydrationPromiseRef = useRef<Promise<void> | null>(null);
+
+  const ensureIdbHydrated = (): Promise<void> => {
+    if (idbHydrationPromiseRef.current) return idbHydrationPromiseRef.current;
+    idbHydrationPromiseRef.current = (async () => {
+      try {
+        const [idbQuestions, idbExams] = await Promise.all([
+          loadFromIndexedDb<Question[]>('questions').catch(() => null),
+          loadFromIndexedDb<Exam[]>('exams').catch(() => null)
+        ]);
+        if (Array.isArray(idbQuestions) && idbQuestions.length > 0) {
+          const map = new Map(questionsRef.current.map(q => [q.id, q]));
+          filterDeleted('questions', idbQuestions).forEach(iq => {
+            if (iq && iq.id) {
+              const existing = map.get(iq.id);
+              map.set(iq.id, existing ? mergeQuestionRecord(existing, iq) : iq);
+            }
+          });
+          const mergedQs = Array.from(map.values());
+          questionsRef.current = mergedQs;
+          setQuestions(mergedQs);
+        }
+        if (Array.isArray(idbExams) && idbExams.length > 0) {
+          const nextExams = [...examsRef.current];
+          filterDeleted('exams', idbExams).forEach(ie => {
+            if (!ie || !ie.id) return;
+            const idx = nextExams.findIndex(
+              e => e.id.toLowerCase() === ie.id.toLowerCase() || (ie.code && e.code.toLowerCase() === ie.code.toLowerCase())
+            );
+            if (idx >= 0) {
+              const cur = nextExams[idx];
+              nextExams[idx] = {
+                ...ie,
+                ...cur,
+                questions: mergeQuestionArrays(cur.questions, ie.questions) || cur.questions || ie.questions
+              };
+            } else {
+              nextExams.push(ie);
+            }
+          });
+          examsRef.current = nextExams;
+          setExams(nextExams);
+        }
+      } catch {
+        // IndexedDB optional in private mode
+      }
+    })();
+    return idbHydrationPromiseRef.current;
+  };
+
+  /**
+   * Replaces heavy inline base64 DataURLs with permanent lightweight Supabase Storage HTTPS CDN URLs
+   * returned by /api/cloud-sync so localStorage never hits quota or strips question images on refresh.
+   */
+  const applyUploadedImageUrls = (urls?: Record<string, string>) => {
+    if (!urls || Object.keys(urls).length === 0) return;
+    const patchQuestion = (q: Question): Question => {
+      const safeId = sanitizeFirestoreId(q.id, 'q');
+      const cdnUrl = urls[q.id] || urls[safeId];
+      if (!cdnUrl || !cdnUrl.startsWith('http')) return q;
+      return {
+        ...q,
+        questionType: 'image',
+        questionImageUrl: cdnUrl,
+        imageUrl: cdnUrl,
+        questionImagePath: cdnUrl
+      };
+    };
+
+    const nextQs = questionsRef.current.map(patchQuestion);
+    questionsRef.current = nextQs;
+    saveToStorage('questions', nextQs);
+    setQuestions(nextQs);
+
+    const nextExs = examsRef.current.map(ex => ({
+      ...ex,
+      questions: Array.isArray(ex.questions) ? ex.questions.map(patchQuestion) : ex.questions
+    }));
+    examsRef.current = nextExs;
+    saveToStorage('exams', nextExs);
+    setExams(nextExs);
+  };
+
   const syncAllExamsToCloud = async () => {
     if (!isVerifiedAdminSignedIn()) {
       showToast('Please connect Google Cloud Sync first so student mobile links work across devices.', 'error');
@@ -707,6 +798,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     let failedCount = 0;
     let fatalMessage: string | null = null;
     try {
+      await ensureIdbHydrated();
       for (const f of foldersRef.current) {
         try {
           await syncFolderToFirestore(f);
@@ -726,7 +818,8 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           const resolvedQs = resolveExamQuestions(ex, questionsRef.current);
           const enrichedExam: Exam = { ...ex, questions: resolvedQs };
           try {
-            await syncExamAndQuestionsToFirestore(enrichedExam, questionsRef.current);
+            const syncRes = await syncExamAndQuestionsToFirestore(enrichedExam, questionsRef.current);
+            applyUploadedImageUrls(syncRes.uploadedImageUrls);
           } catch (err) {
             const info = classifyFirestoreSyncError(err);
             failedCount++;
@@ -758,9 +851,11 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (!isVerifiedAdminSignedIn()) return null;
     setIsCloudSyncing(true);
     try {
+      await ensureIdbHydrated();
       const resolvedQs = resolveExamQuestions(examObj, questionsRef.current);
       const enrichedExam: Exam = { ...examObj, questions: resolvedQs };
       const result = await syncExamAndQuestionsToFirestore(enrichedExam, questionsRef.current);
+      applyUploadedImageUrls(result.uploadedImageUrls);
       if (result.failedCount > 0) {
         showToast(
           `Synced ${result.syncedCount}/${result.totalCount} questions to Cloud (${result.failedCount} failed: ${result.firstError || 'check image size'}).`,
@@ -804,6 +899,8 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
         setIsCloudSyncing(true);
         try {
+          // Always hydrate full-resolution local images from IndexedDB BEFORE merging cloud state or saving back to storage!
+          await ensureIdbHydrated();
           const cloudState = await fetchAdminCloudState();
           if (cloudState) {
             if (cloudState.folders.length > 0) {
@@ -929,7 +1026,8 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 continue;
               }
               try {
-                await syncExamAndQuestionsToFirestore({ ...ex, questions: resolvedQs }, questionsRef.current);
+                const bgRes = await syncExamAndQuestionsToFirestore({ ...ex, questions: resolvedQs }, questionsRef.current);
+                applyUploadedImageUrls(bgRes.uploadedImageUrls);
               } catch (err) {
                 const info = classifyFirestoreSyncError(err);
                 if (info.fatal) {
@@ -1585,28 +1683,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     // 0. Hydrate full-resolution images & exams from IndexedDB (bypasses 5MB localStorage limit)
-    loadFromIndexedDb<Question[]>('questions').then(idbQuestions => {
-      if (Array.isArray(idbQuestions) && idbQuestions.length > 0) {
-        setQuestions(prev => {
-          const map = new Map(prev.map(q => [q.id, q]));
-          filterDeleted('questions', idbQuestions).forEach(iq => {
-            if (iq && iq.id) {
-              const existing = map.get(iq.id);
-              map.set(iq.id, existing ? mergeQuestionRecord(existing, iq) : iq);
-            }
-          });
-          const merged = Array.from(map.values());
-          questionsRef.current = merged;
-          return merged;
-        });
-      }
-    }).catch(() => {});
-
-    loadFromIndexedDb<Exam[]>('exams').then(idbExams => {
-      if (Array.isArray(idbExams) && idbExams.length > 0) {
-        mergeRemoteExamsAndQuestions(idbExams);
-      }
-    }).catch(() => {});
+    ensureIdbHydrated();
 
     // 1. Sync remote students & exams from local Express backend ONLY when running on dev/node host
     if (isLocalBackendApiAvailable()) {
@@ -1990,11 +2067,14 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setIsCloudSyncing(true);
       syncExamAndQuestionsToFirestore(newExam, [...currentQs, ...finalQuestions])
         .then(res => {
+          applyUploadedImageUrls(res.uploadedImageUrls);
           if (res.failedCount > 0) {
             showToast(
               `Cloud sync warning: ${res.syncedCount}/${res.totalCount} questions synced (${res.failedCount} failed).`,
               'error'
             );
+          } else if (res.totalCount > 0) {
+            showToast(`✓ Cloud Synced: All ${res.syncedCount}/${res.totalCount} questions & images are LIVE!`);
           }
         })
         .catch(err => {
@@ -2008,8 +2088,12 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return newExam;
   };
 
-  const attachQuestionsToExam = (qsToAttach: Question[], examId: string) => {
-    if (!qsToAttach || qsToAttach.length === 0) return;
+  const attachQuestionsToExam = async (
+    qsToAttach: Question[],
+    examId: string,
+    onProgress?: (done: number, total: number) => void
+  ): Promise<ExamSyncResult | null> => {
+    if (!qsToAttach || qsToAttach.length === 0) return null;
     let updatedTargetExam: Exam | null = null;
     const nextExams = examsRef.current.map(e => {
       if (e.id.toLowerCase() !== examId.toLowerCase() && e.code.toLowerCase() !== examId.toLowerCase()) {
@@ -2070,25 +2154,33 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       if (isVerifiedAdminSignedIn()) {
         setIsCloudSyncing(true);
-        syncExamAndQuestionsToFirestore(syncedExam, [...questionsRef.current, ...(syncedExam.questions || [])])
-          .then(res => {
-            if (res.failedCount > 0) {
-              showToast(
-                `Cloud sync partial: ${res.syncedCount}/${res.totalCount} questions synced (${res.failedCount} failed).`,
-                'error'
-              );
-            } else if (res.totalCount > 0) {
-              showToast(`✓ Cloud Synced: ${res.syncedCount}/${res.totalCount} questions live for "${syncedExam.title}"!`);
-            }
-          })
-          .catch(err => {
-            const info = classifyFirestoreSyncError(err);
-            console.warn('attachQuestionsToExam cloud sync error:', info.kind, info.rawMessage);
-            showToast(info.userMessage || 'Cloud sync failed. Click Sync Cloud to retry.', 'error');
-          })
-          .finally(() => setIsCloudSyncing(false));
+        try {
+          const res = await syncExamAndQuestionsToFirestore(
+            syncedExam,
+            [...questionsRef.current, ...(syncedExam.questions || [])],
+            onProgress
+          );
+          applyUploadedImageUrls(res.uploadedImageUrls);
+          if (res.failedCount > 0) {
+            showToast(
+              `Cloud sync partial: ${res.syncedCount}/${res.totalCount} questions synced (${res.failedCount} failed).`,
+              'error'
+            );
+          } else if (res.totalCount > 0) {
+            showToast(`✓ Cloud Synced: ${res.syncedCount}/${res.totalCount} questions live for "${syncedExam.title}"!`);
+          }
+          return res;
+        } catch (err) {
+          const info = classifyFirestoreSyncError(err);
+          console.warn('attachQuestionsToExam cloud sync error:', info.kind, info.rawMessage);
+          showToast(info.userMessage || 'Cloud sync failed. Click Sync Cloud to retry.', 'error');
+          return null;
+        } finally {
+          setIsCloudSyncing(false);
+        }
       }
     }
+    return null;
   };
 
   const attachQuestionToExam = (q: Question, examId: string) => {
@@ -2140,6 +2232,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setIsCloudSyncing(true);
         syncExamAndQuestionsToFirestore(targetExam, [...currentQs, ...(targetExam.questions || [])])
           .then(res => {
+            applyUploadedImageUrls(res.uploadedImageUrls);
             if (res.failedCount > 0) {
               showToast(
                 `Cloud sync partial: ${res.syncedCount}/${res.totalCount} questions synced (${res.failedCount} failed).`,

@@ -73,6 +73,7 @@ export interface ExamSyncResult {
   totalCount: number;
   failedCount: number;
   firstError?: string;
+  uploadedImageUrls?: Record<string, string>;
 }
 
 export function sanitizeFirestoreId(raw: string, fallbackPrefix = 'doc'): string {
@@ -321,7 +322,8 @@ const inFlightExamSyncs = new Map<string, Promise<ExamSyncResult>>();
 
 export async function syncExamAndQuestionsToFirestore(
   exam: Exam,
-  questionsList: Question[]
+  questionsList: Question[],
+  onProgress?: (done: number, total: number) => void
 ): Promise<ExamSyncResult> {
   const fallbackId = sanitizeFirestoreId(exam.id, 'exam');
   if (!isVerifiedAdminSignedIn() || !auth.currentUser) {
@@ -331,7 +333,7 @@ export async function syncExamAndQuestionsToFirestore(
   // Serialize overlapping syncs for the same examId so Attach + Share modal never race on setDoc/updateDoc
   const prevInFlight = inFlightExamSyncs.get(fallbackId);
   const runPromise = (prevInFlight ? prevInFlight.catch(() => null) : Promise.resolve(null)).then(() =>
-    executeExamAndQuestionsSync(exam, questionsList, fallbackId)
+    executeExamAndQuestionsSync(exam, questionsList, fallbackId, onProgress)
   );
   inFlightExamSyncs.set(fallbackId, runPromise);
   try {
@@ -346,7 +348,8 @@ export async function syncExamAndQuestionsToFirestore(
 async function executeExamAndQuestionsSync(
   exam: Exam,
   questionsList: Question[],
-  fallbackId: string
+  fallbackId: string,
+  onProgress?: (done: number, total: number) => void
 ): Promise<ExamSyncResult> {
   if (!isVerifiedAdminSignedIn() || !auth.currentUser) {
     return { examId: fallbackId, syncedCount: 0, totalCount: 0, failedCount: 0 };
@@ -409,7 +412,8 @@ async function executeExamAndQuestionsSync(
       questionIds,
       isPublic,
       examPosMarks,
-      normalizedNeg
+      normalizedNeg,
+      onProgress
     );
   }
 

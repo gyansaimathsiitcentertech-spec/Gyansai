@@ -8,6 +8,7 @@ export interface SupabaseExamSyncResult {
   totalCount: number;
   failedCount: number;
   firstError?: string;
+  uploadedImageUrls?: Record<string, string>;
 }
 
 let cachedSupabaseEnabled: boolean | null = null;
@@ -116,7 +117,8 @@ export async function supabaseSyncExamAndQuestions(
   safeQuestionIds: string[],
   isPublic: boolean,
   examPosMarks: number,
-  normalizedNeg: number
+  normalizedNeg: number,
+  onProgress?: (done: number, total: number) => void
 ): Promise<SupabaseExamSyncResult> {
   const headers = await getAdminAuthHeaders();
 
@@ -142,7 +144,7 @@ export async function supabaseSyncExamAndQuestions(
     throw new Error(examJson.error || `Exam sync failed (${examRes.status})`);
   }
 
-  // 2. Upload questions + images in small batches of 5 (stays well under Vercel's 4.5MB request limit)
+  // 2. Pack questions into byte-safe batches (max 2.2MB or 4 questions per POST, always under Vercel's 4.5MB limit)
   const preparedQuestions = resolvedQuestions.map((q, idx) => {
     const rawImageSrc = getQuestionImageSrc(q);
     const qType = resolveQuestionType(q);
@@ -174,21 +176,43 @@ export async function supabaseSyncExamAndQuestions(
     };
   });
 
-  const BATCH_SIZE = 3;
+  const MAX_BATCH_BYTES = 2_200_000;
+  const MAX_BATCH_COUNT = 4;
   const batches: any[][] = [];
-  for (let i = 0; i < preparedQuestions.length; i += BATCH_SIZE) {
-    batches.push(preparedQuestions.slice(i, i + BATCH_SIZE));
+  let currentBatch: any[] = [];
+  let currentBytes = 0;
+
+  for (const item of preparedQuestions) {
+    const estBytes = (item.questionImageUrl?.length || 0) + 1500;
+    if (
+      currentBatch.length > 0 &&
+      (currentBatch.length >= MAX_BATCH_COUNT || currentBytes + estBytes > MAX_BATCH_BYTES)
+    ) {
+      batches.push(currentBatch);
+      currentBatch = [];
+      currentBytes = 0;
+    }
+    currentBatch.push(item);
+    currentBytes += estBytes;
+  }
+  if (currentBatch.length > 0) {
+    batches.push(currentBatch);
   }
 
   let syncedCount = 0;
   let failedCount = 0;
+  let processedSoFar = 0;
   let firstError: string | undefined;
+  const uploadedImageUrls: Record<string, string> = {};
+  const totalCount = resolvedQuestions.length;
 
-  // Run 3 batches concurrently (keeps each payload well under Vercel's 4.5MB limit while syncing 50 Qs in ~3s)
+  onProgress?.(0, totalCount);
+
+  // Run 3 batches concurrently for fast, reliable 50-image cloud sync
   for (let b = 0; b < batches.length; b += 3) {
-    const pair = batches.slice(b, b + 3);
+    const group = batches.slice(b, b + 3);
     const results = await Promise.allSettled(
-      pair.map(async batch => {
+      group.map(async batch => {
         const res = await fetch('/api/cloud-sync', {
           method: 'POST',
           headers,
@@ -207,30 +231,37 @@ export async function supabaseSyncExamAndQuestions(
         }
         return {
           synced: Number(json.syncedCount) || batch.length,
-          failed: Number(json.failedCount) || 0
+          failed: Number(json.failedCount) || 0,
+          urls: (json.uploadedImageUrls && typeof json.uploadedImageUrls === 'object'
+            ? json.uploadedImageUrls
+            : {}) as Record<string, string>
         };
       })
     );
 
     results.forEach((r, idx) => {
+      processedSoFar += group[idx].length;
       if (r.status === 'fulfilled') {
         syncedCount += r.value.synced;
         failedCount += r.value.failed;
+        Object.assign(uploadedImageUrls, r.value.urls);
       } else {
-        failedCount += pair[idx].length;
+        failedCount += group[idx].length;
         if (!firstError) {
           firstError = r.reason instanceof Error ? r.reason.message : String(r.reason);
         }
       }
     });
+    onProgress?.(Math.min(processedSoFar, totalCount), totalCount);
   }
 
   return {
     examId: safeExamId,
     syncedCount,
-    totalCount: resolvedQuestions.length,
+    totalCount,
     failedCount,
-    firstError
+    firstError,
+    uploadedImageUrls
   };
 }
 

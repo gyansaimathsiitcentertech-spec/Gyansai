@@ -1022,10 +1022,34 @@ export default async function handler(req: any, res: any) {
         const batch = Array.isArray(body.questions) ? body.questions.slice(0, 20) : [];
 
         if (batch.length === 0) {
-          return res.status(200).json({ success: true, syncedCount: 0, failedCount: 0 });
+          return res.status(200).json({ success: true, syncedCount: 0, failedCount: 0, uploadedImageUrls: {} });
+        }
+
+        // If any question in this batch arrives with an empty image (e.g. from a quota-trimmed browser cache),
+        // fetch existing cloud image URLs for this exam so we NEVER wipe out an already-uploaded question image.
+        const existingImgById = new Map<string, string>();
+        const hasMissingImg = batch.some((q: Record<string, any>) => !String(q?.questionImageUrl || q?.imageUrl || '').trim());
+        if (hasMissingImg) {
+          try {
+            const existRes = await sbRest(
+              cfg,
+              `portal_exam_questions?select=id,question_image_url&exam_id=eq.${encodeURIComponent(examId)}&limit=300`
+            );
+            if (existRes.ok) {
+              const rows = (await existRes.json()) as Array<{ id?: string; question_image_url?: string }>;
+              rows.forEach(r => {
+                if (r?.id && r?.question_image_url && String(r.question_image_url).trim()) {
+                  existingImgById.set(r.id, String(r.question_image_url).trim());
+                }
+              });
+            }
+          } catch {
+            // Non-fatal fallback
+          }
         }
 
         const preparedRows: Record<string, any>[] = [];
+        const uploadedImageUrls: Record<string, string> = {};
         let failedCount = 0;
 
         await Promise.all(
@@ -1033,9 +1057,16 @@ export default async function handler(req: any, res: any) {
             try {
               const qId = sanitizeId(q.id, 'q');
               const rawImg = String(q.questionImageUrl || q.imageUrl || '').trim();
-              const uploadedUrl = rawImg
+              let uploadedUrl = rawImg
                 ? await uploadImageDataUrlToStorage(cfg, examId, qId, rawImg)
                 : '';
+
+              if (!uploadedUrl && existingImgById.has(qId)) {
+                uploadedUrl = existingImgById.get(qId)!;
+              }
+              if (uploadedUrl && uploadedUrl.startsWith('http')) {
+                uploadedImageUrls[qId] = uploadedUrl;
+              }
 
               const qPos = safeInt(q.marks ?? q.marksPositive ?? examPos, examPos, 0, 100);
               const qNegRaw =
@@ -1054,6 +1085,10 @@ export default async function handler(req: any, res: any) {
                   }))
                 : [];
 
+              const rawText = clampStr(q.questionText || '', 4000);
+              const cleanQuestionText =
+                uploadedUrl && /^Question\s+\d+$/i.test(rawText.trim()) ? '' : rawText;
+
               preparedRows.push({
                 id: qId,
                 exam_id: examId,
@@ -1071,7 +1106,7 @@ export default async function handler(req: any, res: any) {
                 folder_id: clampStr(q.folderId, 128),
                 folder_name: clampStr(q.folderName, 160),
                 tag: clampStr(q.tag, 40),
-                question_text: clampStr(q.questionText || '', 4000),
+                question_text: cleanQuestionText,
                 question_image_url: uploadedUrl,
                 question_image_path: clampStr(q.questionImagePath, 300),
                 formula_note: clampStr(q.formulaNote, 1000),
@@ -1106,7 +1141,8 @@ export default async function handler(req: any, res: any) {
         return res.status(200).json({
           success: true,
           syncedCount: preparedRows.length,
-          failedCount
+          failedCount,
+          uploadedImageUrls
         });
       }
 
