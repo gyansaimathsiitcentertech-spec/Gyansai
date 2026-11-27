@@ -427,28 +427,41 @@ async function uploadImageDataUrlToStorage(
     'Content-Type': mimeType,
     'x-upsert': 'true'
   };
-  try {
-    const firstUseBearer = isJwtLike(cfg.serviceKey) || cachedUseBearerForSecret === true;
-    let uploadRes = await fetch(uploadUrl, {
+  const attemptUpload = async (useBearer: boolean): Promise<Response> =>
+    fetch(uploadUrl, {
       method: 'POST',
-      headers: buildSupabaseHeaders(cfg.serviceKey, uploadExtra, firstUseBearer),
+      headers: buildSupabaseHeaders(cfg.serviceKey, uploadExtra, useBearer),
       body: bytes
     });
+
+  try {
+    const firstUseBearer = isJwtLike(cfg.serviceKey) || cachedUseBearerForSecret === true;
+    let uploadRes = await attemptUpload(firstUseBearer);
     if ((uploadRes.status === 401 || uploadRes.status === 403) && !isJwtLike(cfg.serviceKey)) {
-      const retryRes = await fetch(uploadUrl, {
-        method: 'POST',
-        headers: buildSupabaseHeaders(cfg.serviceKey, uploadExtra, !firstUseBearer),
-        body: bytes
-      });
+      const retryRes = await attemptUpload(!firstUseBearer);
       if (retryRes.ok) {
+        cachedUseBearerForSecret = !firstUseBearer;
         uploadRes = retryRes;
       }
+    } else if (uploadRes.status >= 500 || uploadRes.status === 429) {
+      // Transient storage hiccup: wait 250ms and retry once
+      await new Promise(resolve => setTimeout(resolve, 250));
+      const retryRes = await attemptUpload(firstUseBearer);
+      if (retryRes.ok) uploadRes = retryRes;
     }
     if (uploadRes.ok) {
       return `${cfg.url}/storage/v1/object/public/${STORAGE_BUCKET}/${objectPath}`;
     }
   } catch {
-    // Fall back to storing compressed data URL in PostgreSQL row if bucket hasn't been created yet
+    try {
+      const firstUseBearer = isJwtLike(cfg.serviceKey) || cachedUseBearerForSecret === true;
+      const retryRes = await attemptUpload(firstUseBearer);
+      if (retryRes.ok) {
+        return `${cfg.url}/storage/v1/object/public/${STORAGE_BUCKET}/${objectPath}`;
+      }
+    } catch {
+      // Fall back to storing compressed data URL in PostgreSQL row if bucket hasn't been created yet
+    }
   }
 
   // Fallback keeps question working even before bucket policy runs (only if under 900KB)

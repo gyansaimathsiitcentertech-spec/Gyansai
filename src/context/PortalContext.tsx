@@ -441,8 +441,8 @@ function writeSavedAdminTab(tab: string): void {
   } catch {}
 }
 
-function saveToStorage<T>(key: string, value: T): void {
-  if (key === 'questions' || key === 'exams') {
+function saveToStorage<T>(key: string, value: T, options?: { skipIdb?: boolean }): void {
+  if (!options?.skipIdb && (key === 'questions' || key === 'exams')) {
     saveToIndexedDb(key, value).catch(() => {});
   }
   try {
@@ -707,6 +707,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   useEffect(() => { foldersRef.current = folders; }, [folders]);
 
   const idbHydrationPromiseRef = useRef<Promise<void> | null>(null);
+  const idbHydratedRef = useRef<boolean>(false);
 
   const ensureIdbHydrated = (): Promise<void> => {
     if (idbHydrationPromiseRef.current) return idbHydrationPromiseRef.current;
@@ -751,6 +752,8 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       } catch {
         // IndexedDB optional in private mode
+      } finally {
+        idbHydratedRef.current = true;
       }
     })();
     return idbHydrationPromiseRef.current;
@@ -1607,9 +1610,9 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   useEffect(() => { saveToStorage('users', users); }, [users]);
   useEffect(() => { saveToStorage('batches', batches); }, [batches]);
   useEffect(() => { saveToStorage('teachers', teachers); }, [teachers]);
-  useEffect(() => { saveToStorage('questions', questions); }, [questions]);
+  useEffect(() => { saveToStorage('questions', questions, { skipIdb: !idbHydratedRef.current }); }, [questions]);
   useEffect(() => { saveToStorage('folders', folders); }, [folders]);
-  useEffect(() => { saveToStorage('exams', exams); }, [exams]);
+  useEffect(() => { saveToStorage('exams', exams, { skipIdb: !idbHydratedRef.current }); }, [exams]);
   useEffect(() => { saveToStorage('attempts', attempts); }, [attempts]);
   useEffect(() => { saveToStorage('attendance', attendance); }, [attendance]);
   useEffect(() => { saveToStorage('studyMaterials', studyMaterials); }, [studyMaterials]);
@@ -1748,8 +1751,21 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, [settings?.faviconUrl, settings?.logoUrl]);
 
   const showToast = (message: string, type: 'success' | 'info' | 'error' = 'success') => {
+    const rawMsg: unknown = message;
+    let safeMessage = 'Operation completed.';
+    if (typeof rawMsg === 'string') {
+      safeMessage = rawMsg.trim() === '[object Object]' ? 'Cloud sync error occurred. Please retry.' : rawMsg;
+    } else if (rawMsg && typeof rawMsg === 'object') {
+      const obj = rawMsg as Record<string, unknown>;
+      safeMessage =
+        (typeof obj.message === 'string' && obj.message) ||
+        (typeof obj.error === 'string' && obj.error) ||
+        'Cloud sync error occurred. Please retry.';
+    } else if (rawMsg !== undefined && rawMsg !== null) {
+      safeMessage = String(rawMsg);
+    }
     const id = 'toast-' + Math.random().toString(36).substring(2, 9);
-    setToasts(prev => [...prev, { id, message, type }]);
+    setToasts(prev => [...prev, { id, message: safeMessage, type }]);
     setTimeout(() => {
       setToasts(prev => prev.filter(t => t.id !== id));
     }, 4000);

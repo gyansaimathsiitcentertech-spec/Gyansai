@@ -72,15 +72,52 @@ async function getAdminAuthHeaders(): Promise<Record<string, string>> {
   return headers;
 }
 
+function extractErrorText(rawError: unknown, fallback: string): string {
+  if (!rawError) return fallback;
+  if (typeof rawError === 'string') {
+    const trimmed = rawError.trim();
+    return trimmed && trimmed !== '[object Object]' ? trimmed : fallback;
+  }
+  if (typeof rawError === 'object') {
+    const obj = rawError as Record<string, unknown>;
+    const msg =
+      (typeof obj.message === 'string' && obj.message.trim()) ||
+      (typeof obj.error === 'string' && obj.error.trim()) ||
+      (typeof obj.detail === 'string' && obj.detail.trim()) ||
+      '';
+    const code = typeof obj.code === 'string' ? obj.code.trim() : '';
+    if (msg) return code ? `${code}: ${msg}` : msg;
+    if (code) return code;
+    try {
+      const serialized = JSON.stringify(obj);
+      if (serialized && serialized !== '{}') return serialized.slice(0, 220);
+    } catch {
+      // fall through
+    }
+  }
+  return fallback;
+}
+
 async function parseApiJson(res: Response): Promise<any> {
   const text = await res.text().catch(() => '');
+  const fallback =
+    res.status === 413
+      ? 'Upload batch exceeded server size limit (HTTP 413). Retrying in smaller batches...'
+      : `HTTP ${res.status}`;
   if (!text || text.trim().startsWith('<')) {
-    return { success: false, error: `HTTP ${res.status}` };
+    return { success: false, error: fallback };
   }
   try {
-    return JSON.parse(text);
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object' && !parsed.success && parsed.error !== undefined) {
+      return {
+        ...parsed,
+        error: extractErrorText(parsed.error, fallback)
+      };
+    }
+    return parsed;
   } catch {
-    return { success: false, error: `Invalid server response (${res.status})` };
+    return { success: false, error: text.slice(0, 220) || fallback };
   }
 }
 
@@ -93,7 +130,7 @@ export async function supabaseSyncFolder(folder: ExamFolder): Promise<void> {
   });
   const json = await parseApiJson(res);
   if (!res.ok || !json.success) {
-    throw new Error(json.error || `Folder sync failed (${res.status})`);
+    throw new Error(extractErrorText(json.error, `Folder sync failed (${res.status})`));
   }
 }
 
@@ -106,7 +143,7 @@ export async function supabaseDeleteFolder(folderId: string): Promise<void> {
   });
   const json = await parseApiJson(res);
   if (!res.ok || !json.success) {
-    throw new Error(json.error || `Folder delete failed (${res.status})`);
+    throw new Error(extractErrorText(json.error, `Folder delete failed (${res.status})`));
   }
 }
 
@@ -122,29 +159,41 @@ export async function supabaseSyncExamAndQuestions(
 ): Promise<SupabaseExamSyncResult> {
   const headers = await getAdminAuthHeaders();
 
-  // 1. Upsert exam metadata + prune removed questions
+  // 1. Upsert exam METADATA ONLY (never include exam.questions base64 arrays — keeps POST < 2 KB and prevents Vercel 413!)
+  const examMetaPayload = {
+    id: safeExamId,
+    code: exam.code || safeExamId,
+    title: exam.title,
+    folderId: exam.folderId || '',
+    folderName: exam.folderName || '',
+    targetClass: exam.targetClass || '11th',
+    examCategory: exam.examCategory || 'JEE Mains',
+    durationMinutes: exam.durationMinutes,
+    totalMarks: exam.totalMarks,
+    positiveMarks: examPosMarks,
+    negativeMarks: normalizedNeg,
+    passPercentage: exam.passPercentage,
+    status: exam.status,
+    isPublic,
+    instructions: Array.isArray(exam.instructions) ? exam.instructions.slice(0, 10) : []
+  };
+
   const examRes = await fetch('/api/cloud-sync', {
     method: 'POST',
     headers,
     body: JSON.stringify({
       action: 'sync-exam',
-      exam: {
-        ...exam,
-        id: safeExamId,
-        positiveMarks: examPosMarks,
-        negativeMarks: normalizedNeg,
-        isPublic
-      },
+      exam: examMetaPayload,
       questionIds: safeQuestionIds,
       pruneOrphans: true
     })
   });
   const examJson = await parseApiJson(examRes);
   if (!examRes.ok || !examJson.success) {
-    throw new Error(examJson.error || `Exam sync failed (${examRes.status})`);
+    throw new Error(extractErrorText(examJson.error, `Exam sync failed (${examRes.status})`));
   }
 
-  // 2. Pack questions into byte-safe batches (max 2.2MB or 4 questions per POST, always under Vercel's 4.5MB limit)
+  // 2. Pack questions into byte-safe batches (max 1.5 MB or 3 image questions per POST, always safely under Vercel's 4.5 MB limit)
   const preparedQuestions = resolvedQuestions.map((q, idx) => {
     const rawImageSrc = getQuestionImageSrc(q);
     const qType = resolveQuestionType(q);
@@ -176,24 +225,30 @@ export async function supabaseSyncExamAndQuestions(
     };
   });
 
-  const MAX_BATCH_BYTES = 2_200_000;
-  const MAX_BATCH_COUNT = 4;
+  const MAX_BATCH_BYTES = 1_500_000;
+  const MAX_INLINE_IMAGE_BATCH_COUNT = 3;
+  const MAX_LIGHT_BATCH_COUNT = 12;
   const batches: any[][] = [];
   let currentBatch: any[] = [];
   let currentBytes = 0;
+  let currentHasInlineImage = false;
 
   for (const item of preparedQuestions) {
+    const isInlineDataUrl = typeof item.questionImageUrl === 'string' && item.questionImageUrl.startsWith('data:');
     const estBytes = (item.questionImageUrl?.length || 0) + 1500;
+    const maxCount = currentHasInlineImage || isInlineDataUrl ? MAX_INLINE_IMAGE_BATCH_COUNT : MAX_LIGHT_BATCH_COUNT;
     if (
       currentBatch.length > 0 &&
-      (currentBatch.length >= MAX_BATCH_COUNT || currentBytes + estBytes > MAX_BATCH_BYTES)
+      (currentBatch.length >= maxCount || currentBytes + estBytes > MAX_BATCH_BYTES)
     ) {
       batches.push(currentBatch);
       currentBatch = [];
       currentBytes = 0;
+      currentHasInlineImage = false;
     }
     currentBatch.push(item);
     currentBytes += estBytes;
+    if (isInlineDataUrl) currentHasInlineImage = true;
   }
   if (currentBatch.length > 0) {
     batches.push(currentBatch);
@@ -206,38 +261,53 @@ export async function supabaseSyncExamAndQuestions(
   const uploadedImageUrls: Record<string, string> = {};
   const totalCount = resolvedQuestions.length;
 
+  const postBatch = async (
+    batch: any[]
+  ): Promise<{ synced: number; failed: number; urls: Record<string, string> }> => {
+    const res = await fetch('/api/cloud-sync', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        action: 'sync-question-batch',
+        examId: safeExamId,
+        isPublic,
+        positiveMarks: examPosMarks,
+        negativeMarks: normalizedNeg,
+        questions: batch
+      })
+    });
+    if (res.status === 413 && batch.length > 1) {
+      // Automatically split and upload 1-by-1 if a batch ever hits HTTP 413
+      let subSynced = 0;
+      let subFailed = 0;
+      const subUrls: Record<string, string> = {};
+      for (const singleItem of batch) {
+        const singleRes = await postBatch([singleItem]);
+        subSynced += singleRes.synced;
+        subFailed += singleRes.failed;
+        Object.assign(subUrls, singleRes.urls);
+      }
+      return { synced: subSynced, failed: subFailed, urls: subUrls };
+    }
+    const json = await parseApiJson(res);
+    if (!res.ok || !json.success) {
+      throw new Error(extractErrorText(json.error, `Batch sync failed (${res.status})`));
+    }
+    return {
+      synced: Number(json.syncedCount) || batch.length,
+      failed: Number(json.failedCount) || 0,
+      urls: (json.uploadedImageUrls && typeof json.uploadedImageUrls === 'object'
+        ? json.uploadedImageUrls
+        : {}) as Record<string, string>
+    };
+  };
+
   onProgress?.(0, totalCount);
 
   // Run 3 batches concurrently for fast, reliable 50-image cloud sync
   for (let b = 0; b < batches.length; b += 3) {
     const group = batches.slice(b, b + 3);
-    const results = await Promise.allSettled(
-      group.map(async batch => {
-        const res = await fetch('/api/cloud-sync', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            action: 'sync-question-batch',
-            examId: safeExamId,
-            isPublic,
-            positiveMarks: examPosMarks,
-            negativeMarks: normalizedNeg,
-            questions: batch
-          })
-        });
-        const json = await parseApiJson(res);
-        if (!res.ok || !json.success) {
-          throw new Error(json.error || `Batch sync failed (${res.status})`);
-        }
-        return {
-          synced: Number(json.syncedCount) || batch.length,
-          failed: Number(json.failedCount) || 0,
-          urls: (json.uploadedImageUrls && typeof json.uploadedImageUrls === 'object'
-            ? json.uploadedImageUrls
-            : {}) as Record<string, string>
-        };
-      })
-    );
+    const results = await Promise.allSettled(group.map(batch => postBatch(batch)));
 
     results.forEach((r, idx) => {
       processedSoFar += group[idx].length;
@@ -248,7 +318,10 @@ export async function supabaseSyncExamAndQuestions(
       } else {
         failedCount += group[idx].length;
         if (!firstError) {
-          firstError = r.reason instanceof Error ? r.reason.message : String(r.reason);
+          firstError = extractErrorText(
+            r.reason instanceof Error ? r.reason.message : r.reason,
+            'Batch upload failed'
+          );
         }
       }
     });
@@ -274,7 +347,7 @@ export async function supabaseDeleteExam(examId: string): Promise<void> {
   });
   const json = await parseApiJson(res);
   if (!res.ok || !json.success) {
-    throw new Error(json.error || `Exam delete failed (${res.status})`);
+    throw new Error(extractErrorText(json.error, `Exam delete failed (${res.status})`));
   }
 }
 
@@ -341,7 +414,7 @@ export async function supabaseDeleteAttempt(attemptId: string): Promise<void> {
   });
   const json = await parseApiJson(res);
   if (!res.ok || !json.success) {
-    throw new Error(json.error || `Attempt delete failed (${res.status})`);
+    throw new Error(extractErrorText(json.error, `Attempt delete failed (${res.status})`));
   }
 }
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { usePortal } from '../../context/PortalContext';
 import { Share2, X, Copy, Check, MessageSquare, Mail, QrCode, ExternalLink, Download, Play, FileText, AlertCircle, RefreshCw } from 'lucide-react';
 import QRCode from 'qrcode';
@@ -73,58 +73,94 @@ export const ShareExamModal: React.FC = () => {
   // Short URLs are already compact enough for high-speed smartphone QR scanning
   const qrTargetUrl = activeUrl;
 
+  const latestSyncInputsRef = useRef({
+    currentExam,
+    relevantQuestions,
+    firebaseAdminEmail,
+    syncSingleExamToCloud
+  });
+  latestSyncInputsRef.current = {
+    currentExam,
+    relevantQuestions,
+    firebaseAdminEmail,
+    syncSingleExamToCloud
+  };
+
+  const lastAutoSyncKeyRef = useRef<string>('');
+  const syncInFlightRef = useRef<boolean>(false);
+
   const runSync = useCallback(async (manual = false) => {
-    if (!currentExam) return;
+    const {
+      currentExam: examSnap,
+      relevantQuestions: qsSnap,
+      firebaseAdminEmail: adminEmailSnap,
+      syncSingleExamToCloud: syncFn
+    } = latestSyncInputsRef.current;
+
+    if (!examSnap) return;
+    if (syncInFlightRef.current && !manual) return;
+    syncInFlightRef.current = true;
     if (manual) setIsManualSyncing(true);
     setSyncStatus('syncing');
 
     const payloadExam = {
-      ...currentExam,
-      isPublic: currentExam.status !== 'Draft',
-      questions: relevantQuestions
+      ...examSnap,
+      isPublic: examSnap.status !== 'Draft',
+      questions: qsSnap
     };
 
-    let localOk = false;
-    if (isLocalBackendApiAvailable()) {
-      try {
-        const res = await fetch('/api/sync-exam', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payloadExam)
-        });
-        if (res.ok) localOk = true;
-      } catch {
-        // Ignore on static/serverless hosts
+    try {
+      let localOk = false;
+      if (isLocalBackendApiAvailable()) {
+        try {
+          const res = await fetch('/api/sync-exam', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payloadExam)
+          });
+          if (res.ok) localOk = true;
+        } catch {
+          // Ignore on static/serverless hosts
+        }
       }
-    }
 
-    if (firebaseAdminEmail) {
-      const cloudRes = await syncSingleExamToCloud(payloadExam, { notifySuccess: manual });
-      setCloudSyncResult(cloudRes);
-      if (cloudRes) {
-        if (cloudRes.failedCount === 0 && cloudRes.syncedCount === cloudRes.totalCount) {
-          setSyncStatus('synced');
-        } else if (cloudRes.syncedCount > 0) {
-          setSyncStatus('partial');
+      if (adminEmailSnap) {
+        const cloudRes = await syncFn(payloadExam, { notifySuccess: manual });
+        setCloudSyncResult(cloudRes);
+        if (cloudRes) {
+          if (cloudRes.failedCount === 0 && cloudRes.syncedCount === cloudRes.totalCount) {
+            setSyncStatus('synced');
+          } else if (cloudRes.syncedCount > 0) {
+            setSyncStatus('partial');
+          } else {
+            setSyncStatus(localOk ? 'partial' : 'error');
+          }
         } else {
           setSyncStatus(localOk ? 'partial' : 'error');
         }
       } else {
-        setSyncStatus(localOk ? 'partial' : 'error');
+        setCloudSyncResult(null);
+        setSyncStatus(localOk ? 'synced' : 'error');
       }
-    } else {
-      setCloudSyncResult(null);
-      setSyncStatus(localOk ? 'synced' : 'error');
+    } finally {
+      syncInFlightRef.current = false;
+      if (manual) setIsManualSyncing(false);
     }
+  }, []);
 
-    if (manual) setIsManualSyncing(false);
-  }, [currentExam, relevantQuestions, firebaseAdminEmail, syncSingleExamToCloud]);
-
-  // Sync exam and all questions + original images to Firestore (and local dev server if available) so short links resolve across devices
+  // Auto-sync ONCE per opened exam + question count + admin sign-in (never loops on PortalContext state updates)
+  const currentExamId = currentExam?.id || '';
+  const questionCount = relevantQuestions.length;
   useEffect(() => {
-    if (!currentExam) return;
+    if (!currentExamId) {
+      lastAutoSyncKeyRef.current = '';
+      return;
+    }
+    const syncKey = `${currentExamId}:${questionCount}:${firebaseAdminEmail || ''}`;
+    if (lastAutoSyncKeyRef.current === syncKey) return;
+    lastAutoSyncKeyRef.current = syncKey;
     runSync(false);
-  }, [currentExam, relevantQuestions.length, firebaseAdminEmail, runSync]);
+  }, [currentExamId, questionCount, firebaseAdminEmail, runSync]);
 
   useEffect(() => {
     // Generate an ultra-scannable, high-contrast QR code compliant with ISO/IEC 18004
