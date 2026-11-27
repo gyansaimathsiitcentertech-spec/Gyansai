@@ -46,13 +46,15 @@ import {
   fetchAdminCloudState,
   isVerifiedAdminSignedIn,
   classifyFirestoreSyncError,
-  sanitizeFirestoreId
+  sanitizeFirestoreId,
+  type ExamSyncResult
 } from '../utils/firestoreSync';
 import {
   getQuestionImageSrc,
   normalizeQuestionImageUrl,
   resolveQuestionType,
-  isPlaceholderQuestionText
+  isPlaceholderQuestionText,
+  isLocalBackendApiAvailable
 } from '../utils/imageCompress';
 import { loadFromIndexedDb, saveToIndexedDb, clearIndexedDb } from '../utils/localDb';
 
@@ -132,7 +134,7 @@ interface PortalContextType {
   loginAdmin: (password: string, emailOrUsername?: string) => { success: boolean; error?: string };
   signInAdminWithGoogle: () => Promise<{ success: boolean; error?: string }>;
   syncAllExamsToCloud: () => Promise<void>;
-  syncSingleExamToCloud: (examObj: Exam) => Promise<void>;
+  syncSingleExamToCloud: (examObj: Exam, options?: { notifySuccess?: boolean }) => Promise<ExamSyncResult | null>;
   logoutAdmin: () => void;
   requestAdminAccess: () => void;
 
@@ -190,6 +192,7 @@ interface PortalContextType {
 
   questions: Question[];
   addQuestion: (q: Omit<Question, 'id' | 'createdAt'>) => Question;
+  addQuestionsBatch: (qs: Omit<Question, 'id' | 'createdAt'>[]) => Question[];
   updateQuestion: (id: string, data: Partial<Question>) => void;
   deleteQuestion: (id: string) => void;
   importQuestions: (newQuestions: Question[]) => void;
@@ -341,6 +344,93 @@ function stripHeavyDataUrlsForQuota<T>(key: string, value: T): T {
   return value;
 }
 
+function readAdminAuthCookie(): boolean {
+  try {
+    if (typeof document === 'undefined') return false;
+    return document.cookie.split(';').some(c => c.trim() === 'gyansai_admin_auth=1');
+  } catch {
+    return false;
+  }
+}
+
+function readAdminAuthFlag(): boolean {
+  try {
+    if (typeof window === 'undefined') return false;
+    const ss = sessionStorage.getItem(STORAGE_PREFIX + 'admin_auth');
+    if (ss === 'true') return true;
+    const ls = localStorage.getItem(STORAGE_PREFIX + 'admin_auth');
+    if (ls === 'true') return true;
+    return readAdminAuthCookie();
+  } catch {
+    return readAdminAuthCookie();
+  }
+}
+
+function writeAdminAuthFlag(isAuth: boolean): void {
+  try {
+    if (typeof window !== 'undefined') {
+      sessionStorage.setItem(STORAGE_PREFIX + 'admin_auth', isAuth ? 'true' : 'false');
+    }
+  } catch {}
+  try {
+    if (typeof document !== 'undefined') {
+      if (isAuth) {
+        document.cookie = 'gyansai_admin_auth=1; path=/; max-age=604800; SameSite=Lax';
+      } else {
+        document.cookie = 'gyansai_admin_auth=0; path=/; max-age=0; SameSite=Lax';
+      }
+    }
+  } catch {}
+  saveToStorage('admin_auth', isAuth);
+}
+
+function readSavedPortalMode(): PortalMode | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const raw = sessionStorage.getItem(STORAGE_PREFIX + 'portal_mode') || localStorage.getItem(STORAGE_PREFIX + 'portal_mode');
+    if (raw === 'admin' || raw === 'student' || raw === 'landing' || raw === 'login') {
+      return raw;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedPortalMode(mode: PortalMode): void {
+  if (mode === 'taking_exam' || mode === 'public_exam') return;
+  try {
+    if (typeof window !== 'undefined') {
+      sessionStorage.setItem(STORAGE_PREFIX + 'portal_mode', mode);
+    }
+  } catch {}
+  try {
+    localStorage.setItem(STORAGE_PREFIX + 'portal_mode', mode);
+  } catch {}
+}
+
+function readSavedAdminTab(): string {
+  try {
+    if (typeof window === 'undefined') return 'Dashboard';
+    return sessionStorage.getItem(STORAGE_PREFIX + 'active_admin_tab') ||
+      localStorage.getItem(STORAGE_PREFIX + 'active_admin_tab') ||
+      'Dashboard';
+  } catch {
+    return 'Dashboard';
+  }
+}
+
+function writeSavedAdminTab(tab: string): void {
+  try {
+    if (typeof window !== 'undefined') {
+      sessionStorage.setItem(STORAGE_PREFIX + 'active_admin_tab', tab);
+    }
+  } catch {}
+  try {
+    localStorage.setItem(STORAGE_PREFIX + 'active_admin_tab', tab);
+  } catch {}
+}
+
 function saveToStorage<T>(key: string, value: T): void {
   if (key === 'questions' || key === 'exams') {
     saveToIndexedDb(key, value).catch(() => {});
@@ -355,6 +445,23 @@ function saveToStorage<T>(key: string, value: T): void {
         return;
       } catch {
         // Still over 5MB quota -> IndexedDB holds full state cleanly
+      }
+    } else {
+      // Small critical key (like admin_auth or settings) hit QuotaExceededError because heavy image arrays filled localStorage.
+      // Slim cached questions/exams in localStorage (IndexedDB keeps full-res data) and retry saving the small key.
+      try {
+        const cachedQs = localStorage.getItem(STORAGE_PREFIX + 'questions');
+        if (cachedQs && cachedQs.length > 500000) {
+          localStorage.setItem(STORAGE_PREFIX + 'questions', JSON.stringify(stripHeavyDataUrlsForQuota('questions', JSON.parse(cachedQs))));
+        }
+        const cachedExams = localStorage.getItem(STORAGE_PREFIX + 'exams');
+        if (cachedExams && cachedExams.length > 500000) {
+          localStorage.setItem(STORAGE_PREFIX + 'exams', JSON.stringify(stripHeavyDataUrlsForQuota('exams', JSON.parse(cachedExams))));
+        }
+        localStorage.setItem(STORAGE_PREFIX + key, JSON.stringify(value));
+        return;
+      } catch {
+        // Ignore if still full
       }
     }
     console.warn(`[STORAGE WARNING] Could not persist full ${key} payload in localStorage (exceeds quota); IndexedDB & cloud/server store remain active:`, err);
@@ -416,6 +523,10 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
     } catch {}
     const storedUsers = loadFromStorage('users', INITIAL_USERS);
+    if (readAdminAuthFlag()) {
+      const adminUser = storedUsers.find(u => u.role === 'admin') || INITIAL_USERS[0];
+      return adminUser;
+    }
     return storedUsers[0] || INITIAL_USERS[0];
   });
   const [batches, setBatches] = useState<Batch[]>(() => filterDeleted('batches', loadFromStorage('batches', INITIAL_BATCHES)));
@@ -440,7 +551,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return filterDeleted('payments', loadFromStorage('payments', INITIAL_PAYMENTS));
   });
   const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(() =>
-    loadFromStorage('admin_auth', false)
+    readAdminAuthFlag()
   );
   const [firebaseAdminEmail, setFirebaseAdminEmail] = useState<string | null>(null);
   const [isCloudSyncing, setIsCloudSyncing] = useState<boolean>(false);
@@ -456,12 +567,18 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (hasExamRouteInLocation()) {
         return 'public_exam';
       }
-      const isAuth = loadFromStorage('admin_auth', false);
+      const isAuth = readAdminAuthFlag();
+      const savedMode = readSavedPortalMode();
       if (path.includes('/admin')) {
         return isAuth ? 'admin' : 'landing';
       }
-      if (path.includes('/app') || path.includes('/student')) return 'student';
       if (path.includes('/login') || path.includes('/auth')) return 'login';
+      if (path.includes('/app') || path.includes('/student')) {
+        return isAuth && savedMode === 'admin' ? 'admin' : 'student';
+      }
+      if (isAuth && savedMode === 'admin') {
+        return 'admin';
+      }
       return 'landing';
     } catch {
       return 'landing';
@@ -480,6 +597,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
     portalModeRef.current = mode;
     setPortalModeState(mode);
+    writeSavedPortalMode(mode);
     try {
       if (mode === 'landing') {
         window.history.pushState({}, '', '/');
@@ -494,7 +612,11 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       // ignore
     }
   };
-  const [activeAdminTab, setActiveAdminTab] = useState<string>('Dashboard');
+  const [activeAdminTab, setActiveAdminTabState] = useState<string>(() => readSavedAdminTab());
+  const setActiveAdminTab = (tab: string) => {
+    setActiveAdminTabState(tab);
+    writeSavedAdminTab(tab);
+  };
   const [activeStudentTab, setActiveStudentTab] = useState<string>('Dashboard');
 
   const [activeExamIdForCBT, setActiveExamIdForCBT] = useState<string | null>(() => {
@@ -627,27 +749,57 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   };
 
-  const syncSingleExamToCloud = async (examObj: Exam) => {
-    if (!isVerifiedAdminSignedIn()) return;
+  const syncSingleExamToCloud = async (
+    examObj: Exam,
+    options?: { notifySuccess?: boolean }
+  ): Promise<ExamSyncResult | null> => {
+    if (!isVerifiedAdminSignedIn()) return null;
     setIsCloudSyncing(true);
     try {
       const resolvedQs = resolveExamQuestions(examObj, questionsRef.current);
       const enrichedExam: Exam = { ...examObj, questions: resolvedQs };
-      await syncExamAndQuestionsToFirestore(enrichedExam, questionsRef.current);
+      const result = await syncExamAndQuestionsToFirestore(enrichedExam, questionsRef.current);
+      if (result.failedCount > 0) {
+        showToast(
+          `Synced ${result.syncedCount}/${result.totalCount} questions to Cloud (${result.failedCount} failed: ${result.firstError || 'check image size'}).`,
+          'error'
+        );
+      } else if (options?.notifySuccess) {
+        showToast(
+          `Cloud Sync verified: "${examObj.title}" (${result.syncedCount}/${result.totalCount} questions) is LIVE on public links!`
+        );
+      }
+      return result;
     } catch (err) {
       const info = classifyFirestoreSyncError(err);
       console.warn('Single exam sync warning:', info.kind, info.rawMessage);
       showToast(info.userMessage || 'Cloud sync warning: some exam data may need retry.', 'error');
+      return null;
     } finally {
       setIsCloudSyncing(false);
     }
   };
 
-  // Monitor Firebase Auth state for admin cloud sync
+  // Monitor Firebase Auth state for admin cloud sync & session recovery after refresh
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser && fbUser.emailVerified && fbUser.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()) {
         setFirebaseAdminEmail(fbUser.email);
+        setIsAdminAuthenticated(true);
+        writeAdminAuthFlag(true);
+        if (typeof window !== 'undefined' && !hasExamRouteInLocation() && !sessionStorage.getItem('cbt_active_taking_exam')) {
+          const pathLower = window.location.pathname.toLowerCase();
+          const savedMode = readSavedPortalMode();
+          if (pathLower.includes('/admin') || savedMode === 'admin') {
+            const adminUser = INITIAL_USERS.find(u => u.role === 'admin') || INITIAL_USERS[0];
+            setCurrentUser(prev => (prev?.role === 'admin' ? prev : adminUser));
+            if (portalModeRef.current !== 'admin') {
+              portalModeRef.current = 'admin';
+              setPortalModeState('admin');
+              writeSavedPortalMode('admin');
+            }
+          }
+        }
         setIsCloudSyncing(true);
         try {
           const cloudState = await fetchAdminCloudState();
@@ -1244,10 +1396,20 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         } else if (path.toLowerCase().includes('/login')) {
           setPortalModeState('login');
         } else if (path.toLowerCase().includes('/student') || path.toLowerCase().includes('/app')) {
-          setPortalModeState('student');
+          const isAuth = readAdminAuthFlag();
+          const savedMode = readSavedPortalMode();
+          if (isAuth && savedMode === 'admin') {
+            portalModeRef.current = 'admin';
+            setPortalModeState('admin');
+          } else {
+            setPortalModeState('student');
+          }
         } else if (path.toLowerCase().includes('/admin')) {
-          const isAuth = loadFromStorage('admin_auth', false);
+          const isAuth = readAdminAuthFlag();
           setPortalModeState(isAuth ? 'admin' : 'landing');
+        } else if (readAdminAuthFlag() && readSavedPortalMode() === 'admin') {
+          portalModeRef.current = 'admin';
+          setPortalModeState('admin');
         }
       } catch (err) {
         console.error('Error resolving URL route:', err);
@@ -1282,7 +1444,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       localStorage.setItem('gyansai_payment_approvals_v1', JSON.stringify(payments));
     } catch {}
   }, [payments]);
-  useEffect(() => { saveToStorage('admin_auth', isAdminAuthenticated); }, [isAdminAuthenticated]);
+  useEffect(() => { writeAdminAuthFlag(isAdminAuthenticated); }, [isAdminAuthenticated]);
 
   // Synchronize persisted students, IndexedDB full-res images, backend disk store, and public Firestore exams on mount
   useEffect(() => {
@@ -1523,7 +1685,10 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     showToast('Faculty removed.');
   };
 
-  const addQuestion = (qData: Omit<Question, 'id' | 'createdAt'>): Question => {
+  const buildNormalizedQuestion = (
+    qData: Omit<Question, 'id' | 'createdAt'>,
+    indexOffset = 0
+  ): Question => {
     const resolvedImg = getQuestionImageSrc(qData) || undefined;
     const resolvedPath = normalizeQuestionImageUrl(qData.questionImagePath) || undefined;
     const resolvedQType = resolveQuestionType({
@@ -1532,12 +1697,21 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       imageUrl: resolvedImg,
       questionImagePath: resolvedPath
     });
-    const newQ: Question = {
+    const posMarks = qData.marks ?? qData.marksPositive ?? 4;
+    const negMarks =
+      qData.negativeMarks !== undefined
+        ? qData.negativeMarks
+        : qData.marksNegative !== undefined
+        ? qData.marksNegative
+        : -1;
+    return {
       ...qData,
-      id: 'q-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
+      id: `q-${Date.now()}-${indexOffset}-${Math.random().toString(36).substring(2, 6)}`,
       chapter: qData.chapter || qData.topic,
-      marks: qData.marks ?? qData.marksPositive ?? 4,
-      negativeMarks: qData.negativeMarks ?? qData.marksNegative ?? -1,
+      marks: posMarks,
+      negativeMarks: negMarks,
+      marksPositive: posMarks,
+      marksNegative: negMarks,
       questionType: resolvedQType,
       questionText: resolvedQType === 'image' && isPlaceholderQuestionText(qData.questionText) ? '' : (qData.questionText || ''),
       questionImageUrl: resolvedImg,
@@ -1545,12 +1719,26 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       ...(resolvedPath ? { questionImagePath: resolvedPath } : {}),
       createdAt: new Date().toISOString().split('T')[0]
     };
+  };
+
+  const addQuestion = (qData: Omit<Question, 'id' | 'createdAt'>): Question => {
+    const newQ = buildNormalizedQuestion(qData, 0);
     const nextQuestions = [newQ, ...questionsRef.current];
     questionsRef.current = nextQuestions;
     saveToStorage('questions', nextQuestions);
     setQuestions(nextQuestions);
     showToast(`Question ${newQ.code} added to Question Bank.`);
     return newQ;
+  };
+
+  const addQuestionsBatch = (qsData: Omit<Question, 'id' | 'createdAt'>[]): Question[] => {
+    if (!qsData || qsData.length === 0) return [];
+    const createdList = qsData.map((qData, idx) => buildNormalizedQuestion(qData, idx));
+    const nextQuestions = [...createdList, ...questionsRef.current];
+    questionsRef.current = nextQuestions;
+    saveToStorage('questions', nextQuestions);
+    setQuestions(nextQuestions);
+    return createdList;
   };
 
   const updateQuestion = (id: string, data: Partial<Question>) => {
@@ -1602,13 +1790,15 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setExams(nextExams);
 
     syncedExams.forEach(updatedEx => {
-      try {
-        fetch('/api/sync-exam', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(updatedEx)
-        }).catch(() => {});
-      } catch {}
+      if (isLocalBackendApiAvailable()) {
+        try {
+          fetch('/api/sync-exam', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(updatedEx)
+          }).catch(() => {});
+        } catch {}
+      }
       syncExamAndQuestionsToFirestore(updatedEx, updatedEx.questions || nextQuestions).catch(() => {});
     });
 
@@ -1705,14 +1895,33 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (newExam.folderId) {
       setFolders(prev => prev.map(f => f.id === newExam.folderId ? { ...f, examCount: f.examCount + 1 } : f));
     }
-    try {
-      fetch('/api/sync-exam', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(newExam)
-      }).catch(() => {});
-    } catch {}
-    syncExamAndQuestionsToFirestore(newExam, [...currentQs, ...finalQuestions]).catch(() => {});
+    if (isLocalBackendApiAvailable()) {
+      try {
+        fetch('/api/sync-exam', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(newExam)
+        }).catch(() => {});
+      } catch {}
+    }
+    if (isVerifiedAdminSignedIn()) {
+      setIsCloudSyncing(true);
+      syncExamAndQuestionsToFirestore(newExam, [...currentQs, ...finalQuestions])
+        .then(res => {
+          if (res.failedCount > 0) {
+            showToast(
+              `Cloud sync warning: ${res.syncedCount}/${res.totalCount} questions synced (${res.failedCount} failed).`,
+              'error'
+            );
+          }
+        })
+        .catch(err => {
+          const info = classifyFirestoreSyncError(err);
+          console.warn('addExam cloud sync error:', info.kind, info.rawMessage);
+          if (info.fatal) showToast(info.userMessage, 'error');
+        })
+        .finally(() => setIsCloudSyncing(false));
+    }
     showToast(`Exam "${newExam.title}" created successfully!`);
     return newExam;
   };
@@ -1767,14 +1976,35 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     if (updatedTargetExam) {
       const syncedExam: Exam = updatedTargetExam;
-      try {
-        fetch('/api/sync-exam', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(syncedExam)
-        }).catch(() => {});
-      } catch {}
-      syncExamAndQuestionsToFirestore(syncedExam, [...questionsRef.current, ...(syncedExam.questions || [])]).catch(() => {});
+      if (isLocalBackendApiAvailable()) {
+        try {
+          fetch('/api/sync-exam', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(syncedExam)
+          }).catch(() => {});
+        } catch {}
+      }
+      if (isVerifiedAdminSignedIn()) {
+        setIsCloudSyncing(true);
+        syncExamAndQuestionsToFirestore(syncedExam, [...questionsRef.current, ...(syncedExam.questions || [])])
+          .then(res => {
+            if (res.failedCount > 0) {
+              showToast(
+                `Cloud sync partial: ${res.syncedCount}/${res.totalCount} questions synced (${res.failedCount} failed).`,
+                'error'
+              );
+            } else if (res.totalCount > 0) {
+              showToast(`✓ Cloud Synced: ${res.syncedCount}/${res.totalCount} questions live for "${syncedExam.title}"!`);
+            }
+          })
+          .catch(err => {
+            const info = classifyFirestoreSyncError(err);
+            console.warn('attachQuestionsToExam cloud sync error:', info.kind, info.rawMessage);
+            showToast(info.userMessage || 'Cloud sync failed. Click Sync Cloud to retry.', 'error');
+          })
+          .finally(() => setIsCloudSyncing(false));
+      }
     }
   };
 
@@ -1788,6 +2018,9 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const nextExams = examsRef.current.map(e => {
       if (e.id !== id) return e;
       const updated: Exam = { ...e, ...data };
+      if (data.status !== undefined && data.isPublic === undefined) {
+        updated.isPublic = data.status === 'Live' || data.status === 'Active' || data.status === 'Published';
+      }
       if (data.sections && (!data.questions || data.questions.length === 0)) {
         const qIds = data.sections.flatMap(s => s.questionIds || []);
         const attached = qIds.map(qId => {
@@ -1811,14 +2044,35 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     if (updatedExamObj) {
       const targetExam: Exam = updatedExamObj;
-      try {
-        fetch('/api/sync-exam', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(targetExam)
-        }).catch(() => {});
-      } catch {}
-      syncExamAndQuestionsToFirestore(targetExam, currentQs).catch(() => {});
+      if (isLocalBackendApiAvailable()) {
+        try {
+          fetch('/api/sync-exam', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(targetExam)
+          }).catch(() => {});
+        } catch {}
+      }
+      if (isVerifiedAdminSignedIn()) {
+        setIsCloudSyncing(true);
+        syncExamAndQuestionsToFirestore(targetExam, [...currentQs, ...(targetExam.questions || [])])
+          .then(res => {
+            if (res.failedCount > 0) {
+              showToast(
+                `Cloud sync partial: ${res.syncedCount}/${res.totalCount} questions synced (${res.failedCount} failed).`,
+                'error'
+              );
+            } else if (data.questions || data.sections) {
+              showToast(`✓ Cloud Synced: ${res.syncedCount}/${res.totalCount} questions live on public links!`);
+            }
+          })
+          .catch(err => {
+            const info = classifyFirestoreSyncError(err);
+            console.warn('updateExam cloud sync error:', info.kind, info.rawMessage);
+            if (info.fatal) showToast(info.userMessage, 'error');
+          })
+          .finally(() => setIsCloudSyncing(false));
+      }
     }
     showToast('Exam updated.');
   };
@@ -2181,16 +2435,30 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     startExamForStudent(targetExamObj.id, student);
   };
 
-  const loginAdmin = (password: string, emailOrUsername?: string): { success: boolean; error?: string } => {
+  const enterAdminConsole = (keepExistingTab = false) => {
+    const adminUser = users.find(u => u.role === 'admin') || INITIAL_USERS[0];
+    setIsAdminAuthenticated(true);
+    writeAdminAuthFlag(true);
+    setCurrentUser(adminUser);
+    setAdminLoginModalOpen(false);
+    portalModeRef.current = 'admin';
+    setPortalModeState('admin');
+    writeSavedPortalMode('admin');
+    if (!keepExistingTab) {
+      setActiveAdminTab('Dashboard');
+    }
+    try {
+      if (typeof window !== 'undefined' && !window.location.pathname.toLowerCase().includes('/admin')) {
+        window.history.pushState({}, '', '/admin');
+      }
+    } catch {}
+    return adminUser;
+  };
+
+  const loginAdmin = (password: string, _emailOrUsername?: string): { success: boolean; error?: string } => {
     const expectedPassword = (settings.adminPassword || 'admin123').trim();
     if (password.trim() === expectedPassword) {
-      setIsAdminAuthenticated(true);
-      saveToStorage('admin_auth', true);
-      const adminUser = users.find(u => u.role === 'admin') || INITIAL_USERS[0];
-      setCurrentUser(adminUser);
-      setAdminLoginModalOpen(false);
-      setPortalModeState('admin');
-      setActiveAdminTab('Dashboard');
+      const adminUser = enterAdminConsole(false);
       showToast(`Admin access granted. Welcome, ${adminUser.name}!`);
       return { success: true };
     }
@@ -2212,13 +2480,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         };
       }
       setFirebaseAdminEmail(result.user.email);
-      setIsAdminAuthenticated(true);
-      saveToStorage('admin_auth', true);
-      const adminUser = users.find(u => u.role === 'admin') || INITIAL_USERS[0];
-      setCurrentUser(adminUser);
-      setAdminLoginModalOpen(false);
-      setPortalModeState('admin');
-      setActiveAdminTab('Dashboard');
+      enterAdminConsole(false);
       showToast('Google Cloud Sync connected! Exams & image questions now sync across all mobile links.');
       return { success: true };
     } catch (err: any) {
@@ -2257,19 +2519,24 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const logoutAdmin = () => {
     setIsAdminAuthenticated(false);
-    saveToStorage('admin_auth', false);
+    writeAdminAuthFlag(false);
+    writeSavedPortalMode('landing');
     signOut(auth).catch(() => {});
     const studentUser = users.find(u => u.role === 'student') || INITIAL_USERS[1];
     setCurrentUser(studentUser);
+    portalModeRef.current = 'landing';
     setPortalModeState('landing');
+    try {
+      if (typeof window !== 'undefined') {
+        window.history.pushState({}, '', '/');
+      }
+    } catch {}
     showToast('Signed out of Administrator Console.');
   };
 
   const requestAdminAccess = () => {
     if (isAdminAuthenticated) {
-      const adminUser = users.find(u => u.role === 'admin') || INITIAL_USERS[0];
-      setCurrentUser(adminUser);
-      setPortalModeState('admin');
+      enterAdminConsole(true);
     } else {
       setAdminLoginModalOpen(true);
     }
@@ -2365,6 +2632,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         deleteTeacher,
         questions,
         addQuestion,
+        addQuestionsBatch,
         updateQuestion,
         deleteQuestion,
         importQuestions,
