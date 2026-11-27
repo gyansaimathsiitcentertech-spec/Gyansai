@@ -122,6 +122,16 @@ alter table public.portal_exam_questions enable row level security;
 alter table public.portal_registrations enable row level security;
 alter table public.portal_attempts enable row level security;
 
+-- Explicitly grant server-side service_role access (required on newer Supabase Postgres projects for sb_secret_* keys)
+grant usage on schema public to service_role;
+grant all on table
+  public.portal_folders,
+  public.portal_exams,
+  public.portal_exam_questions,
+  public.portal_registrations,
+  public.portal_attempts
+to service_role;
+
 -- 7. Create Public Storage Bucket for Exam Question Images (1 GB Free Tier, fast CDN delivery)
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values (
