@@ -1,8 +1,22 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { usePortal } from '../../context/PortalContext';
-import { X, Upload, Save, Plus, Share2, Folder, CheckCircle2 } from 'lucide-react';
+import { X, Upload, Save, Plus, Share2, Folder, CheckCircle2, Images, Trash2, Loader2, KeyRound } from 'lucide-react';
 import { Question } from '../../types';
-import { processQuestionImageUpload } from '../../utils/imageCompress';
+import {
+  processQuestionImageUpload,
+  processQuestionImagesBatch,
+  parseBulkAnswerKeys,
+  normalizeExamTag
+} from '../../utils/imageCompress';
+
+interface ModalBulkDraft {
+  id: string;
+  fileName: string;
+  imageUrl: string;
+  imagePath?: string;
+  correctAnswer: 'A' | 'B' | 'C' | 'D';
+  topic: string;
+}
 
 export const CreateQuestionModal: React.FC = () => {
   const {
@@ -15,7 +29,9 @@ export const CreateQuestionModal: React.FC = () => {
     exams,
     folders,
     addQuestion,
+    addQuestionsBatch,
     attachQuestionToExam,
+    attachQuestionsToExam,
     setActiveExamIdForShare,
     setActiveAdminTab,
     showToast
@@ -35,8 +51,14 @@ export const CreateQuestionModal: React.FC = () => {
   const [uploadedImagePath, setUploadedImagePath] = useState<string>('');
   const [isProcessingImage, setIsProcessingImage] = useState(false);
   const [lastSavedFingerprint, setLastSavedFingerprint] = useState<string>('');
+  const [uploadMode, setUploadMode] = useState<'single' | 'bulk'>('single');
+  const [bulkDrafts, setBulkDrafts] = useState<ModalBulkDraft[]>([]);
+  const [bulkAnswerKeyInput, setBulkAnswerKeyInput] = useState('');
+  const [isProcessingBulk, setIsProcessingBulk] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const bulkInputRef = useRef<HTMLInputElement>(null);
 
   const computeCurrentFingerprint = () =>
     JSON.stringify({
@@ -119,9 +141,120 @@ export const CreateQuestionModal: React.FC = () => {
     }
   };
 
+  const handleBulkImagesSelected = async (files: FileList | File[] | null) => {
+    if (!files || files.length === 0) return;
+    setIsProcessingBulk(true);
+    setBulkProgress({ done: 0, total: files.length });
+    try {
+      const processed = await processQuestionImagesBatch(
+        files,
+        { examId: selectedExamId || undefined },
+        (done, total) => setBulkProgress({ done, total })
+      );
+      if (processed.length === 0) {
+        showToast('Please select valid image files (PNG, JPG, WebP).', 'error');
+        return;
+      }
+      const nextDrafts: ModalBulkDraft[] = processed.map(({ file, processed: img }, idx) => ({
+        id: `qbulk-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+        fileName: file.name,
+        imageUrl: img.questionImageUrl,
+        imagePath: img.questionImagePath || img.serverImageUrl,
+        correctAnswer: 'A',
+        topic: file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || `Question ${idx + 1}`
+      }));
+      setBulkDrafts(prev => [...prev, ...nextDrafts]);
+      showToast(`Prepared ${nextDrafts.length} image(s) in order!`);
+    } catch (err) {
+      console.error('Bulk image upload failed:', err);
+      showToast('Some images could not be processed.', 'error');
+    } finally {
+      setIsProcessingBulk(false);
+      setBulkProgress(null);
+      if (bulkInputRef.current) bulkInputRef.current.value = '';
+    }
+  };
+
+  const handleApplyBulkKeys = () => {
+    const parsed = parseBulkAnswerKeys(bulkAnswerKeyInput, bulkDrafts.length);
+    if (parsed.length === 0) {
+      showToast('Paste answer keys like A,B,C,D or 1.A 2.B 3.C', 'error');
+      return;
+    }
+    setBulkDrafts(prev =>
+      prev.map((item, idx) =>
+        parsed[idx] ? { ...item, correctAnswer: parsed[idx] as 'A' | 'B' | 'C' | 'D' } : item
+      )
+    );
+    showToast(`Applied ${parsed.length} answer key(s)!`);
+  };
+
+  const handleSaveBulkAndFinish = (openShare: boolean) => {
+    if (bulkDrafts.length === 0) {
+      showToast('Please select at least one question image.', 'error');
+      return;
+    }
+    const effectiveFolderId = selectedExam?.folderId || selectedFolder?.id || activeTargetFolderIdForQuestion || undefined;
+    const effectiveFolderName = selectedExam?.folderName || selectedFolder?.name || undefined;
+    const resolvedExamTag = selectedExam?.examCategory
+      ? normalizeExamTag(selectedExam.examCategory)
+      : targetClass === 'MHT-CET'
+      ? 'MHT-CET'
+      : 'JEE Mains';
+    const posMarks = Number(marksPositive) || 4;
+    const negMarks = -Math.abs(Number(marksNegative) || 0);
+    const resolvedTargetClass = selectedExam?.targetClass || (targetClass === 'MHT-CET' ? '12th' : targetClass);
+
+    const createdQs = addQuestionsBatch(
+      bulkDrafts.map((item, idx) => ({
+        examId: selectedExamId || undefined,
+        code: `MATH-Q${currentQIndex + idx}-${Date.now().toString().slice(-4)}`,
+        subject: 'Mathematics',
+        chapter: effectiveFolderName || `${resolvedExamTag} Practice`,
+        topic: item.topic || effectiveFolderName || `${resolvedExamTag} Practice`,
+        type: 'single_choice' as const,
+        questionType: 'image' as const,
+        difficulty: 'Moderate' as const,
+        tag: resolvedExamTag,
+        targetClass: resolvedTargetClass as any,
+        folderId: effectiveFolderId,
+        folderName: effectiveFolderName,
+        year: `[${new Date().getFullYear()}]`,
+        questionText: '',
+        questionImageUrl: item.imageUrl,
+        questionImagePath: item.imagePath,
+        imageUrl: item.imageUrl,
+        options: [
+          { id: 'opt-1', label: 'A', text: 'Option A' },
+          { id: 'opt-2', label: 'B', text: 'Option B' },
+          { id: 'opt-3', label: 'C', text: 'Option C' },
+          { id: 'opt-4', label: 'D', text: 'Option D' }
+        ],
+        correctAnswer: item.correctAnswer,
+        marks: posMarks,
+        negativeMarks: negMarks,
+        marksPositive: posMarks,
+        marksNegative: negMarks,
+        explanation: `Official answer key: Option ${item.correctAnswer}.`
+      }))
+    );
+
+    if (selectedExamId && createdQs.length > 0) {
+      attachQuestionsToExam(createdQs, selectedExamId);
+    }
+
+    setBulkDrafts([]);
+    setBulkAnswerKeyInput('');
+    setUploadMode('single');
+    finalizeModal(openShare);
+  };
+
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 1) {
+      setUploadMode('bulk');
+      handleBulkImagesSelected(e.dataTransfer.files);
+    } else if (e.dataTransfer.files && e.dataTransfer.files[0]) {
       handleImageFile(e.dataTransfer.files[0]);
     }
   };
@@ -150,7 +283,11 @@ export const CreateQuestionModal: React.FC = () => {
 
     const effectiveFolderId = selectedExam?.folderId || selectedFolder?.id || activeTargetFolderIdForQuestion || undefined;
     const effectiveFolderName = selectedExam?.folderName || selectedFolder?.name || undefined;
-    const tagPrefix = targetClass === 'MHT-CET' ? 'CET' : `${targetClass} JEE`;
+    const tagPrefix = selectedExam?.examCategory
+      ? normalizeExamTag(selectedExam.examCategory)
+      : targetClass === 'MHT-CET'
+      ? 'MHT-CET'
+      : 'JEE Mains';
     const finalCorrectAnswer = questionType === 'Numerical Value' ? numericalAnswer.trim() : correctAnswer;
     const posMarks = Number(marksPositive) || 4;
     const negMarks = -Math.abs(Number(marksNegative) || 0);
@@ -160,13 +297,13 @@ export const CreateQuestionModal: React.FC = () => {
       examId: selectedExamId || undefined,
       code: `MATH-Q${currentQIndex}-${Date.now().toString().slice(-4)}`,
       subject: 'Mathematics',
-      chapter: effectiveFolderName || 'JEE & Entrance Exam Practice',
-      topic: effectiveFolderName || 'JEE & Entrance Exam Practice',
+      chapter: effectiveFolderName || `${tagPrefix} Practice`,
+      topic: effectiveFolderName || `${tagPrefix} Practice`,
       type: questionType === 'Numerical Value' ? 'numerical' : questionType === 'MCQ — Multiple' ? 'multiple_choice' : 'single_choice',
       questionType: resolvedQType,
       difficulty: 'Moderate',
       tag: tagPrefix,
-      targetClass: targetClass === 'MHT-CET' ? '12th' : targetClass,
+      targetClass: selectedExam?.targetClass || (targetClass === 'MHT-CET' ? '12th' : targetClass),
       folderId: effectiveFolderId,
       folderName: effectiveFolderName,
       year: `[${new Date().getFullYear()}]`,
@@ -271,6 +408,9 @@ export const CreateQuestionModal: React.FC = () => {
     setActiveTargetExamIdForQuestion(null);
     setActiveTargetFolderIdForQuestion(null);
     setLastSavedFingerprint('');
+    setBulkDrafts([]);
+    setBulkAnswerKeyInput('');
+    setUploadMode('single');
     resetCurrentFields();
   };
 
@@ -341,7 +481,163 @@ export const CreateQuestionModal: React.FC = () => {
           </div>
         </div>
 
+        {/* Mode Switcher: Single Question vs Fast Bulk Image Upload */}
+        <div className="px-6 pt-3 pb-2 bg-gray-50 border-b border-gray-200 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setUploadMode('single')}
+            className={`px-3 py-1.5 rounded text-xs font-bold cursor-pointer transition ${
+              uploadMode === 'single'
+                ? 'bg-[#002FA7] text-white shadow-2xs'
+                : 'bg-white border border-gray-300 text-gray-700 hover:bg-gray-100'
+            }`}
+          >
+            Single Question (Q{currentQIndex})
+          </button>
+          <button
+            type="button"
+            onClick={() => setUploadMode('bulk')}
+            className={`px-3 py-1.5 rounded text-xs font-bold flex items-center space-x-1.5 cursor-pointer transition ${
+              uploadMode === 'bulk'
+                ? 'bg-emerald-600 text-white shadow-2xs'
+                : 'bg-emerald-50 border border-emerald-300 text-emerald-800 hover:bg-emerald-100'
+            }`}
+          >
+            <Images className="w-3.5 h-3.5" />
+            <span>Bulk Upload Images (Fast{bulkDrafts.length > 0 ? ` • ${bulkDrafts.length}` : ''})</span>
+          </button>
+        </div>
+
         {/* Modal Form Body */}
+        {uploadMode === 'bulk' ? (
+          <div className="p-6 space-y-4">
+            <input
+              type="file"
+              ref={bulkInputRef}
+              multiple
+              accept="image/*"
+              className="hidden"
+              onChange={e => handleBulkImagesSelected(e.target.files)}
+            />
+
+            <div
+              onDragOver={e => e.preventDefault()}
+              onDrop={e => {
+                e.preventDefault();
+                handleBulkImagesSelected(e.dataTransfer.files);
+              }}
+              onClick={() => !isProcessingBulk && bulkInputRef.current?.click()}
+              className="border-2 border-dashed border-emerald-400 bg-emerald-50/40 hover:bg-emerald-50 rounded-lg p-6 text-center cursor-pointer transition"
+            >
+              {isProcessingBulk ? (
+                <div className="flex flex-col items-center space-y-1.5 text-emerald-800 font-bold">
+                  <Loader2 className="w-6 h-6 animate-spin" />
+                  <span>
+                    Processing {bulkProgress ? `${bulkProgress.done} / ${bulkProgress.total}` : '...'} images in parallel...
+                  </span>
+                </div>
+              ) : (
+                <div className="flex flex-col items-center space-y-1">
+                  <Upload className="w-6 h-6 text-emerald-700" />
+                  <span className="font-bold text-emerald-900">
+                    Drop or Click to Select 10–100 Question Images at Once
+                  </span>
+                  <span className="text-[11px] text-emerald-700">
+                    Auto-sorted in numeric order (1.png, 2.png, ... 50.png) &bull; Instant batch attach + Cloud Sync
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {bulkDrafts.length > 0 && (
+              <div className="space-y-3">
+                <div className="flex items-center gap-2 bg-slate-50 p-2.5 rounded border border-slate-200">
+                  <KeyRound className="w-4 h-4 text-[#002FA7] shrink-0" />
+                  <input
+                    type="text"
+                    value={bulkAnswerKeyInput}
+                    onChange={e => setBulkAnswerKeyInput(e.target.value)}
+                    placeholder="Quick Answer Key Paste: A,B,C,D,A... or 1.A 2.B 3.C"
+                    className="flex-1 px-2.5 py-1.5 border border-gray-300 rounded text-xs font-mono bg-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleApplyBulkKeys}
+                    className="px-3 py-1.5 bg-[#002FA7] hover:bg-blue-800 text-white font-bold rounded text-xs cursor-pointer shrink-0"
+                  >
+                    Apply Keys
+                  </button>
+                </div>
+
+                <div className="max-h-56 overflow-y-auto space-y-2 pr-1">
+                  {bulkDrafts.map((item, idx) => (
+                    <div key={item.id} className="p-2 border border-gray-200 rounded bg-white flex items-center gap-2.5">
+                      <span className="font-mono font-bold text-[#002FA7] text-xs w-8 shrink-0">
+                        Q{currentQIndex + idx}
+                      </span>
+                      <img
+                        src={item.imageUrl}
+                        alt={item.fileName}
+                        className="w-14 h-11 object-contain bg-slate-50 border border-gray-200 rounded shrink-0"
+                      />
+                      <span className="flex-1 truncate text-xs text-gray-800 font-medium">{item.fileName}</span>
+                      <div className="flex items-center space-x-1 shrink-0">
+                        {(['A', 'B', 'C', 'D'] as const).map(opt => (
+                          <button
+                            key={opt}
+                            type="button"
+                            onClick={() =>
+                              setBulkDrafts(prev =>
+                                prev.map((d, i) => (i === idx ? { ...d, correctAnswer: opt } : d))
+                              )
+                            }
+                            className={`w-6 h-6 rounded text-[11px] font-bold cursor-pointer ${
+                              item.correctAnswer === opt
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                            }`}
+                          >
+                            {opt}
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setBulkDrafts(prev => prev.filter((_, i) => i !== idx))}
+                        className="p-1 text-red-500 hover:bg-red-50 rounded cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="pt-3 border-t border-gray-200 flex flex-wrap items-center justify-end gap-2">
+              {selectedExam && (
+                <button
+                  type="button"
+                  disabled={bulkDrafts.length === 0 || isProcessingBulk}
+                  onClick={() => handleSaveBulkAndFinish(true)}
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-semibold text-xs rounded flex items-center space-x-1.5 cursor-pointer shadow-2xs transition"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>Attach All {bulkDrafts.length} &amp; Share Link</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={bulkDrafts.length === 0 || isProcessingBulk}
+                onClick={() => handleSaveBulkAndFinish(false)}
+                className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 disabled:opacity-50 text-white font-semibold text-xs rounded flex items-center space-x-1.5 cursor-pointer shadow-2xs transition"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Attach All {bulkDrafts.length} Images &amp; Sync</span>
+              </button>
+            </div>
+          </div>
+        ) : (
         <div className="p-6 space-y-4">
           {/* 1. Question text */}
           <div>
@@ -553,6 +849,7 @@ export const CreateQuestionModal: React.FC = () => {
             </button>
           </div>
         </div>
+        )}
       </div>
     </div>
   );

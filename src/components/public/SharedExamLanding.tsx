@@ -16,7 +16,9 @@ import {
   Copy,
   Check,
   Play,
-  RotateCcw
+  RotateCcw,
+  RefreshCw,
+  AlertCircle
 } from 'lucide-react';
 import { InstituteLogo } from '../common/InstituteLogo';
 import { resolveExamQuestions } from '../../utils/examShare';
@@ -386,6 +388,28 @@ export const SharedExamLanding: React.FC = () => {
                 </div>
               </div>
             </div>
+
+            {questionsCount === 0 && (
+              <div className="p-4 bg-amber-50 border border-amber-300 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950">
+                <div className="flex items-start space-x-2">
+                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold">Questions are syncing or not published yet</div>
+                    <p className="text-[11px] text-amber-900 mt-0.5">
+                      If the teacher just uploaded this exam paper, click <strong>Reload Paper</strong> to fetch all assigned questions from Cloud.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={retryResolveExamRoute}
+                  className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded flex items-center justify-center space-x-1.5 cursor-pointer shrink-0 transition"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Reload Paper</span>
+                </button>
+              </div>
+            )}
 
             {/* Instructions */}
             <div className="bg-white p-5 border border-slate-200 rounded-lg shadow-2xs space-y-2.5">

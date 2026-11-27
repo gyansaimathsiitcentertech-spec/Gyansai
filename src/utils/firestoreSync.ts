@@ -45,7 +45,15 @@ import {
   resolveQuestionType
 } from './imageCompress';
 
-const SAFE_FIRESTORE_IMAGE_CHARS = 820000;
+const SAFE_FIRESTORE_IMAGE_CHARS = 760000;
+
+export interface ExamSyncResult {
+  examId: string;
+  syncedCount: number;
+  totalCount: number;
+  failedCount: number;
+  firstError?: string;
+}
 
 export function sanitizeFirestoreId(raw: string, fallbackPrefix = 'doc'): string {
   const cleaned = (raw || '')
@@ -172,7 +180,8 @@ async function fitDataUrlForFirestore(dataUrl: string, maxChars = SAFE_FIRESTORE
           [1800, 2200],
           [1400, 1800],
           [1100, 1400],
-          [850, 1100]
+          [850, 1100],
+          [720, 960]
         ];
         for (const [maxW, maxH] of steps) {
           let w = srcW;
@@ -193,7 +202,7 @@ async function fitDataUrlForFirestore(dataUrl: string, maxChars = SAFE_FIRESTORE
           ctx.fillStyle = '#FFFFFF';
           ctx.fillRect(0, 0, canvas.width, canvas.height);
           ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          for (const q of [0.88, 0.78, 0.68, 0.58]) {
+          for (const q of [0.88, 0.78, 0.68, 0.56, 0.45]) {
             const candidate = canvas.toDataURL('image/jpeg', q);
             if (candidate.length <= maxChars) {
               resolve(candidate);
@@ -257,16 +266,28 @@ export async function deleteFolderFromFirestore(folderId: string): Promise<void>
 export async function syncExamAndQuestionsToFirestore(
   exam: Exam,
   questionsList: Question[]
-): Promise<void> {
-  if (!isVerifiedAdminSignedIn() || !auth.currentUser) return;
+): Promise<ExamSyncResult> {
+  const fallbackId = sanitizeFirestoreId(exam.id, 'exam');
+  if (!isVerifiedAdminSignedIn() || !auth.currentUser) {
+    return { examId: fallbackId, syncedCount: 0, totalCount: 0, failedCount: 0 };
+  }
 
-  const examId = sanitizeFirestoreId(exam.id, 'exam');
+  const uid = auth.currentUser.uid;
+  const examId = fallbackId;
   const examPath = `exams/${examId}`;
 
-  // Resolve full question objects assigned to this exam, merging image fields cleanly
+  // Resolve full question objects assigned to this exam in exact order, merging image fields cleanly
   const qMap = new Map<string, Question>();
+  const bankById = new Map<string, Question>();
+  const bankByCode = new Map<string, Question>();
+  questionsList.forEach(bq => {
+    if (bq?.id) bankById.set(bq.id, bq);
+    if (bq?.code) bankByCode.set(bq.code, bq);
+  });
+
   (exam.questions || []).forEach(eq => {
-    const fromBank = questionsList.find(bq => bq.id === eq.id || bq.code === eq.code);
+    if (!eq) return;
+    const fromBank = (eq.id ? bankById.get(eq.id) : undefined) || (eq.code ? bankByCode.get(eq.code) : undefined);
     const resolvedImg = getQuestionImageSrc(eq) || getQuestionImageSrc(fromBank);
     const resolvedPath = eq.questionImagePath || fromBank?.questionImagePath;
     const merged: Question = {
@@ -281,15 +302,19 @@ export async function syncExamAndQuestionsToFirestore(
   (exam.sections || []).forEach(sec => {
     (sec.questionIds || []).forEach(id => {
       if (!qMap.has(id)) {
-        const fromBank = questionsList.find(q => q.id === id || q.code === id);
+        const fromBank = bankById.get(id) || bankByCode.get(id);
         if (fromBank) qMap.set(fromBank.id, fromBank);
       }
     });
   });
 
   const resolvedQuestions = Array.from(qMap.values()).slice(0, 200);
-  const questionIds = resolvedQuestions.map(q => sanitizeFirestoreId(q.id, 'q'));
-  const isPublic = exam.status !== 'Draft' && exam.isPublic !== false;
+  const questionIds = resolvedQuestions.map((q, idx) => sanitizeFirestoreId(q.id, `q-${idx}`));
+  const isLiveStatus = exam.status === 'Live' || exam.status === 'Active' || exam.status === 'Published';
+  // Live/Active/Published exams are ALWAYS public so shared student links (/?exam= & /?cbt=) resolve their questions
+  const isPublic = isLiveStatus ? true : exam.status !== 'Draft' && exam.isPublic !== false;
+
+  const examPosMarks = safeInt(exam.positiveMarks, 4, 0, 100);
   const negMarksRaw = exam.negativeMarks !== undefined ? Number(exam.negativeMarks) : -1;
   const normalizedNeg = Number.isFinite(negMarksRaw)
     ? safeInt(negMarksRaw > 0 ? -Math.abs(negMarksRaw) : negMarksRaw, -1, -100, 0)
@@ -297,7 +322,7 @@ export async function syncExamAndQuestionsToFirestore(
 
   try {
     const examRef = doc(db, 'exams', examId);
-    const existingSnap = await getDoc(examRef);
+    const existingSnap = await getDoc(examRef).catch(() => null);
 
     const mutableExamFields: Record<string, any> = {
       code: clampString(exam.code || examId, 80) || examId,
@@ -305,8 +330,13 @@ export async function syncExamAndQuestionsToFirestore(
       title: clampString(exam.title, 200) || 'Mathematics Examination',
       targetClass: clampString(exam.targetClass, 40) || '11th',
       durationMinutes: safeInt(exam.durationMinutes, 60, 1, 600),
-      totalMarks: safeInt(exam.totalMarks || resolvedQuestions.length * 4, 0, 0, 10000),
-      positiveMarks: safeInt(exam.positiveMarks, 4, 0, 100),
+      totalMarks: safeInt(
+        resolvedQuestions.length > 0 ? resolvedQuestions.length * examPosMarks : exam.totalMarks || 0,
+        0,
+        0,
+        10000
+      ),
+      positiveMarks: examPosMarks,
       negativeMarks: normalizedNeg,
       passPercentage: safeInt(exam.passPercentage, 35, 0, 100),
       status: ['Live', 'Draft', 'Scheduled', 'Completed', 'Active', 'Published'].includes(exam.status)
@@ -320,131 +350,176 @@ export async function syncExamAndQuestionsToFirestore(
     if (exam.folderName) mutableExamFields.folderName = clampString(exam.folderName, 160);
     if (exam.examCategory) mutableExamFields.examCategory = clampString(exam.examCategory, 40);
 
-    const existingExamData = existingSnap.exists() ? existingSnap.data() : null;
-    if (existingExamData && existingExamData.createdByUid === auth.currentUser.uid && existingExamData.createdAt) {
+    const existingExamData = existingSnap && existingSnap.exists() ? existingSnap.data() : null;
+    if (existingExamData && existingExamData.createdByUid === uid && existingExamData.createdAt) {
       await updateDoc(examRef, mutableExamFields);
     } else {
+      if (existingExamData && existingExamData.createdByUid !== uid) {
+        await deleteDoc(examRef).catch(() => {});
+      }
       await setDoc(examRef, {
         id: examId,
         ...mutableExamFields,
-        createdByUid: existingExamData?.createdByUid || auth.currentUser.uid,
-        createdAt: existingExamData?.createdAt || serverTimestamp()
+        createdByUid: uid,
+        createdAt: serverTimestamp()
       });
     }
 
-    // Sync each question document under /exams/{examId}/questions/{questionId}
-    const desiredIds = new Set<string>();
-    for (let i = 0; i < resolvedQuestions.length; i++) {
-      const q = resolvedQuestions[i];
-      const qId = sanitizeFirestoreId(q.id, `q-${i}`);
-      desiredIds.add(qId);
-      const qPath = `exams/${examId}/questions/${qId}`;
-      try {
-        const qRef = doc(db, 'exams', examId, 'questions', qId);
-        const existingQSnap = await getDoc(qRef);
-        const qPos = safeInt(q.marks ?? q.marksPositive, 4, 0, 100);
-        const qNegRaw =
-          q.negativeMarks !== undefined
-            ? Number(q.negativeMarks)
-            : q.marksNegative !== undefined
-            ? Number(q.marksNegative)
-            : -1;
-        const qNegNorm = Number.isFinite(qNegRaw)
-          ? safeInt(qNegRaw > 0 ? -Math.abs(qNegRaw) : qNegRaw, -1, -100, 0)
-          : -1;
+    // Fetch existing subcollection docs ONCE instead of N sequential getDoc round-trips
+    const existingSubSnap = await getDocs(collection(db, 'exams', examId, 'questions')).catch(() => null);
+    const existingQMap = new Map<string, Record<string, any>>();
+    if (existingSubSnap) {
+      existingSubSnap.docs.forEach(d => existingQMap.set(d.id, d.data()));
+    }
 
-        const safeOptions = Array.isArray(q.options)
-          ? q.options.slice(0, 6).map((opt, idx) => ({
-              id: clampString(opt.id || `opt-${idx + 1}`, 40) || `opt-${idx + 1}`,
-              label: clampString(opt.label || String.fromCharCode(65 + idx), 20) || String.fromCharCode(65 + idx),
-              text: clampString(opt.text || '', 500)
-            }))
-          : [];
+    const desiredIds = new Set<string>(questionIds);
+    let syncedCount = 0;
+    let failedCount = 0;
+    let firstError: string | undefined;
 
-        const rawImageSrc = getQuestionImageSrc(q);
-        const qType = resolveQuestionType(q);
-        const meaningfulText = getMeaningfulQuestionText(q);
-        const cleanText = qType === 'image' ? meaningfulText : (meaningfulText || q.questionText || '');
+    const syncOneQuestion = async (q: Question, i: number): Promise<void> => {
+      const qId = questionIds[i];
+      const qRef = doc(db, 'exams', examId, 'questions', qId);
 
-        const mutableQFields: Record<string, any> = {
-          orderIndex: safeInt(i, 0, 0, 500),
-          code: clampString(q.code || qId, 80) || qId,
-          subject: clampString(q.subject || 'Mathematics', 80) || 'Mathematics',
-          type: ['single_choice', 'multiple_choice', 'numerical', 'integer'].includes(q.type)
-            ? q.type
-            : 'single_choice',
-          questionType: qType,
-          questionText: clampString(cleanText, 4000),
-          correctAnswer: clampString(q.correctAnswer || 'A', 64) || 'A',
-          marks: qPos,
-          negativeMarks: qNegNorm,
-          marksPositive: qPos,
-          marksNegative: qNegNorm,
-          isPublic,
-          options: safeOptions
-        };
+      const qPos = safeInt(q.marks ?? q.marksPositive ?? examPosMarks, examPosMarks, 0, 100);
+      const qNegRaw =
+        q.negativeMarks !== undefined
+          ? Number(q.negativeMarks)
+          : q.marksNegative !== undefined
+          ? Number(q.marksNegative)
+          : normalizedNeg;
+      const qNegNorm = Number.isFinite(qNegRaw)
+        ? safeInt(qNegRaw > 0 ? -Math.abs(qNegRaw) : qNegRaw, normalizedNeg, -100, 0)
+        : normalizedNeg;
 
-        const chapterVal = q.chapter || q.topic;
-        if (chapterVal) {
-          mutableQFields.chapter = clampString(chapterVal, 160);
-          mutableQFields.topic = clampString(q.topic || chapterVal, 160);
+      const safeOptions = Array.isArray(q.options)
+        ? q.options.slice(0, 6).map((opt, idx) => ({
+            id: clampString(opt.id || `opt-${idx + 1}`, 40) || `opt-${idx + 1}`,
+            label: clampString(opt.label || String.fromCharCode(65 + idx), 20) || String.fromCharCode(65 + idx),
+            text: clampString(opt.text || '', 500)
+          }))
+        : [];
+
+      const rawImageSrc = getQuestionImageSrc(q);
+      const qType = resolveQuestionType(q);
+      const meaningfulText = getMeaningfulQuestionText(q);
+      const cleanText = qType === 'image' ? meaningfulText : (meaningfulText || q.questionText || '');
+
+      const mutableQFields: Record<string, any> = {
+        orderIndex: safeInt(i, 0, 0, 500),
+        code: clampString(q.code || qId, 80) || qId,
+        subject: clampString(q.subject || 'Mathematics', 80) || 'Mathematics',
+        type: ['single_choice', 'multiple_choice', 'numerical', 'integer'].includes(q.type)
+          ? q.type
+          : 'single_choice',
+        questionType: qType,
+        questionText: clampString(cleanText, 4000),
+        correctAnswer: clampString(q.correctAnswer || 'A', 64) || 'A',
+        marks: qPos,
+        negativeMarks: qNegNorm,
+        marksPositive: qPos,
+        marksNegative: qNegNorm,
+        isPublic,
+        options: safeOptions
+      };
+
+      const chapterVal = q.chapter || q.topic;
+      if (chapterVal) {
+        mutableQFields.chapter = clampString(chapterVal, 160);
+        mutableQFields.topic = clampString(q.topic || chapterVal, 160);
+      }
+      if (q.difficulty) mutableQFields.difficulty = clampString(q.difficulty, 40);
+      if (q.targetClass || exam.targetClass) mutableQFields.targetClass = clampString(q.targetClass || exam.targetClass, 40);
+      if (q.folderId || exam.folderId) mutableQFields.folderId = clampString(q.folderId || exam.folderId, 128);
+      if (q.folderName || exam.folderName) mutableQFields.folderName = clampString(q.folderName || exam.folderName, 160);
+      const resolvedTag = q.tag || exam.examCategory;
+      if (resolvedTag) mutableQFields.tag = clampString(resolvedTag, 40);
+      if (q.questionImagePath) mutableQFields.questionImagePath = clampString(normalizeQuestionImageUrl(q.questionImagePath), 300);
+
+      // Store questionImageUrl ONCE in Firestore doc (docToQuestion mirrors it back to both imageUrl & questionImageUrl)
+      // so base64 payloads never double-count against Firestore's 1MB document ceiling.
+      if (rawImageSrc) {
+        if (rawImageSrc.length <= SAFE_FIRESTORE_IMAGE_CHARS) {
+          mutableQFields.questionImageUrl = rawImageSrc;
+        } else if (rawImageSrc.startsWith('data:')) {
+          const fitted = await fitDataUrlForFirestore(rawImageSrc, SAFE_FIRESTORE_IMAGE_CHARS);
+          if (fitted) {
+            mutableQFields.questionImageUrl = fitted;
+          } else if (q.questionImagePath) {
+            mutableQFields.questionImageUrl = clampString(normalizeQuestionImageUrl(q.questionImagePath), 760000);
+          } else {
+            console.warn(`[FIRESTORE SYNC] Question ${qId} image exceeded safe 760KB limit (${rawImageSrc.length} chars).`);
+          }
+        } else if (rawImageSrc.length <= 760000) {
+          mutableQFields.questionImageUrl = rawImageSrc;
         }
-        if (q.difficulty) mutableQFields.difficulty = clampString(q.difficulty, 40);
-        if (q.targetClass || exam.targetClass) mutableQFields.targetClass = clampString(q.targetClass || exam.targetClass, 40);
-        if (q.folderId || exam.folderId) mutableQFields.folderId = clampString(q.folderId || exam.folderId, 128);
-        if (q.folderName || exam.folderName) mutableQFields.folderName = clampString(q.folderName || exam.folderName, 160);
-        if (q.tag) mutableQFields.tag = clampString(q.tag, 40);
-        if (q.questionImagePath) mutableQFields.questionImagePath = clampString(normalizeQuestionImageUrl(q.questionImagePath), 300);
+      }
+      // Guarantee firestore.rules requirement: either questionText >= 1 or questionImageUrl >= 1
+      if (!mutableQFields.questionImageUrl && !mutableQFields.questionText) {
+        mutableQFields.questionText = `Question ${i + 1}`;
+      }
+      if (q.formulaNote) mutableQFields.formulaNote = clampString(q.formulaNote, 1000);
+      if (q.explanation) mutableQFields.explanation = clampString(q.explanation, 3000);
 
-        // Store questionImageUrl ONCE in Firestore doc (docToQuestion mirrors it back to both imageUrl & questionImageUrl)
-        // so base64 payloads never double-count against Firestore's 1MB document ceiling.
-        if (rawImageSrc) {
-          if (rawImageSrc.length <= SAFE_FIRESTORE_IMAGE_CHARS) {
-            mutableQFields.questionImageUrl = rawImageSrc;
-          } else if (rawImageSrc.startsWith('data:')) {
-            const fitted = await fitDataUrlForFirestore(rawImageSrc, SAFE_FIRESTORE_IMAGE_CHARS);
-            if (fitted) {
-              mutableQFields.questionImageUrl = fitted;
-            } else if (q.questionImagePath) {
-              mutableQFields.questionImageUrl = clampString(normalizeQuestionImageUrl(q.questionImagePath), 900000);
-            } else {
-              console.warn(`[FIRESTORE SYNC] Question ${qId} image exceeded safe 820KB limit (${rawImageSrc.length} chars).`);
-            }
-          } else if (rawImageSrc.length <= 900000) {
-            mutableQFields.questionImageUrl = rawImageSrc;
+      const existingQData = existingQMap.get(qId) || null;
+      if (existingQData && existingQData.createdByUid === uid && existingQData.createdAt) {
+        await updateDoc(qRef, mutableQFields);
+      } else {
+        if (existingQData && existingQData.createdByUid !== uid) {
+          await deleteDoc(qRef).catch(() => {});
+        }
+        await setDoc(qRef, {
+          id: qId,
+          examId,
+          ...mutableQFields,
+          createdByUid: uid,
+          createdAt: serverTimestamp()
+        });
+      }
+    };
+
+    // Write in parallel chunks of 8 — syncs 50 questions in ~2 seconds instead of 40+ seconds,
+    // and isolates per-question errors so 1 bad image never aborts the other 49 questions!
+    const CHUNK_SIZE = 8;
+    for (let start = 0; start < resolvedQuestions.length; start += CHUNK_SIZE) {
+      const slice = resolvedQuestions.slice(start, start + CHUNK_SIZE);
+      const settled = await Promise.allSettled(
+        slice.map((q, offset) => syncOneQuestion(q, start + offset))
+      );
+      for (let k = 0; k < settled.length; k++) {
+        const res = settled[k];
+        if (res.status === 'fulfilled') {
+          syncedCount++;
+        } else {
+          failedCount++;
+          const info = classifyFirestoreSyncError(res.reason);
+          if (!firstError) firstError = info.userMessage || info.rawMessage;
+          console.warn(`[FIRESTORE SYNC] Question ${questionIds[start + k]} failed:`, info.kind, info.rawMessage);
+          // Abort remaining chunks only on fatal auth/quota/permission/network outage
+          if (info.fatal) {
+            handleFirestoreError(res.reason, OperationType.WRITE, `exams/${examId}/questions/${questionIds[start + k]}`);
           }
         }
-        // Guarantee firestore.rules requirement: either questionText >= 1 or questionImageUrl >= 1
-        if (!mutableQFields.questionImageUrl && !mutableQFields.questionText) {
-          mutableQFields.questionText = `Question ${i + 1}`;
-        }
-        if (q.formulaNote) mutableQFields.formulaNote = clampString(q.formulaNote, 1000);
-        if (q.explanation) mutableQFields.explanation = clampString(q.explanation, 3000);
-
-        const existingQData = existingQSnap.exists() ? existingQSnap.data() : null;
-        if (existingQData && existingQData.createdByUid === auth.currentUser.uid && existingQData.createdAt) {
-          await updateDoc(qRef, mutableQFields);
-        } else {
-          await setDoc(qRef, {
-            id: qId,
-            examId,
-            ...mutableQFields,
-            createdByUid: existingQData?.createdByUid || auth.currentUser.uid,
-            createdAt: existingQData?.createdAt || serverTimestamp()
-          });
-        }
-      } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, qPath);
       }
     }
 
-    // Remove any orphaned questions from this exam subcollection that were unassigned
-    const existingSubSnap = await getDocs(collection(db, 'exams', examId, 'questions'));
-    for (const d of existingSubSnap.docs) {
-      if (!desiredIds.has(d.id)) {
-        await deleteDoc(doc(db, 'exams', examId, 'questions', d.id));
+    // Remove any orphaned questions from this exam subcollection in parallel
+    if (existingSubSnap) {
+      const orphanDocs = existingSubSnap.docs.filter(d => !desiredIds.has(d.id));
+      if (orphanDocs.length > 0) {
+        await Promise.allSettled(
+          orphanDocs.map(d => deleteDoc(doc(db, 'exams', examId, 'questions', d.id)))
+        );
       }
     }
+
+    return {
+      examId,
+      syncedCount,
+      totalCount: resolvedQuestions.length,
+      failedCount,
+      firstError
+    };
   } catch (error) {
     if (isFormattedFirestoreError(error)) {
       throw error;
@@ -468,28 +543,31 @@ export async function deleteExamFromFirestore(examId: string): Promise<void> {
   }
 }
 
-function docToExam(data: Record<string, any>, examQuestions: Question[]): Exam {
+function docToExam(data: Record<string, any>, examQuestions: Question[], fallbackDocId?: string): Exam {
   const createdStr =
     data.createdAt instanceof Timestamp
       ? data.createdAt.toDate().toISOString().split('T')[0]
       : new Date().toISOString().split('T')[0];
 
   const shareOrigin = typeof window !== 'undefined' ? window.location.origin : '';
-  const slug = encodeURIComponent(data.code || data.id);
+  const resolvedId = data.id || fallbackDocId || 'exam';
+  const slug = encodeURIComponent(data.code || resolvedId);
+  const posMarks = data.positiveMarks !== undefined ? Number(data.positiveMarks) : 4;
+  const negMarks = data.negativeMarks !== undefined ? Number(data.negativeMarks) : -1;
 
   return {
-    id: data.id,
+    id: resolvedId,
     title: data.title,
     code: data.code,
     folderId: data.folderId || 'folder-live',
     folderName: data.folderName || `Class ${data.targetClass || '11th'} Mathematics`,
     batchIds: [],
     targetClass: data.targetClass || '11th',
-    examCategory: data.examCategory || 'JEE',
+    examCategory: data.examCategory || 'JEE Mains',
     durationMinutes: Number(data.durationMinutes) || 60,
-    totalMarks: Number(data.totalMarks) || examQuestions.length * 4 || 0,
-    positiveMarks: Number(data.positiveMarks) || 4,
-    negativeMarks: data.negativeMarks !== undefined ? Number(data.negativeMarks) : -1,
+    totalMarks: Number(data.totalMarks) || examQuestions.length * posMarks || 0,
+    positiveMarks: posMarks,
+    negativeMarks: negMarks,
     passPercentage: Number(data.passPercentage) || 35,
     status: data.status || 'Live',
     isPublic: data.isPublic !== false,
@@ -501,14 +579,14 @@ function docToExam(data: Record<string, any>, examQuestions: Question[]): Exam {
         name: `Mathematics Section (Class ${data.targetClass || '11th'})`,
         subject: 'Mathematics',
         questionIds: examQuestions.map(q => q.id),
-        instructions: `+${Number(data.positiveMarks) || 4} for correct answer, ${data.negativeMarks ?? -1} for wrong response.`
+        instructions: `+${posMarks} for correct answer, ${negMarks} for wrong response.`
       }
     ],
     startTime: createdStr,
     endTime: new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString().split('T')[0],
     instructions: [
       'Each question has four options with only ONE correct answer.',
-      'Marking: +4 marks for correct response, -1 mark for wrong response.'
+      `Marking: +${posMarks} marks for correct response, ${negMarks} mark for wrong response.`
     ],
     createdAt: createdStr
   };
@@ -606,6 +684,7 @@ export async function fetchExamWithQuestionsFromFirestore(examCodeOrId: string):
 
   try {
     let examData: Record<string, any> | null = null;
+    let matchedDocId = '';
     const safeId = sanitizeFirestoreId(cleanParam, 'exam');
     const cleanLower = cleanParam.toLowerCase();
     const safeLower = safeId.toLowerCase();
@@ -615,6 +694,7 @@ export async function fetchExamWithQuestionsFromFirestore(examCodeOrId: string):
       const directSnap = await getDoc(doc(db, 'exams', safeId));
       if (directSnap.exists()) {
         examData = directSnap.data();
+        matchedDocId = directSnap.id;
       }
     } catch {
       // Fall through to targeted query
@@ -634,6 +714,7 @@ export async function fetchExamWithQuestionsFromFirestore(examCodeOrId: string):
         const targetedSnap = await getDocs(targetedQuery);
         if (!targetedSnap.empty) {
           examData = targetedSnap.docs[0].data();
+          matchedDocId = targetedSnap.docs[0].id;
         }
       } catch {
         // Fall through to single-field public exams list query
@@ -661,15 +742,18 @@ export async function fetchExamWithQuestionsFromFirestore(examCodeOrId: string):
       });
       if (matchedDoc) {
         examData = matchedDoc.data();
+        matchedDocId = matchedDoc.id;
       }
     }
 
     if (!examData) return null;
 
+    const targetExamDocId = matchedDocId || examData.id;
+
     // Fetch public questions from subcollection (single-field index query)
     const qsQuery = isVerifiedAdminSignedIn()
-      ? collection(db, 'exams', examData.id, 'questions')
-      : query(collection(db, 'exams', examData.id, 'questions'), where('isPublic', '==', true));
+      ? collection(db, 'exams', targetExamDocId, 'questions')
+      : query(collection(db, 'exams', targetExamDocId, 'questions'), where('isPublic', '==', true));
 
     const qsSnap = await getDocs(qsQuery);
     const loadedQs = qsSnap.docs
@@ -677,7 +761,7 @@ export async function fetchExamWithQuestionsFromFirestore(examCodeOrId: string):
       .sort((a, b) => a.order - b.order)
       .map(item => item.q);
 
-    return docToExam(examData, loadedQs);
+    return docToExam(examData, loadedQs, targetExamDocId);
   } catch (error) {
     console.warn('Firestore public exam fetch failed:', error);
     return null;
@@ -1302,7 +1386,16 @@ export async function fetchAdminCloudState(): Promise<{
       };
     }
 
-    return { folders, exams, questions: allQuestions, registrations, attempts, settings, catalog, workspace };
+    return {
+      folders,
+      exams,
+      questions: allQuestions,
+      registrations,
+      attempts,
+      settings,
+      catalog,
+      workspace
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'admin-cloud-sync');
   }

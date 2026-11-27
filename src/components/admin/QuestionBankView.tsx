@@ -10,11 +10,17 @@ import {
   Check,
   Folder,
   Zap,
-  CheckCircle2
+  CheckCircle2,
+  Loader2,
+  KeyRound
 } from 'lucide-react';
 import { Question } from '../../types';
 import {
   processQuestionImageUpload,
+  processQuestionImagesBatch,
+  parseBulkAnswerKeys,
+  normalizeExamTag,
+  matchesQuestionCategoryFilter,
   getQuestionImageSrc,
   getMeaningfulQuestionText,
   resolveQuestionType
@@ -35,6 +41,7 @@ export const QuestionBankView: React.FC = () => {
     folders,
     exams,
     addQuestion,
+    addQuestionsBatch,
     updateQuestion,
     deleteQuestion,
     attachQuestionsToExam,
@@ -59,7 +66,9 @@ export const QuestionBankView: React.FC = () => {
   const [bulkItems, setBulkItems] = useState<BulkImageItem[]>([]);
   const [bulkTargetClass, setBulkTargetClass] = useState<'11th' | '12th' | 'Repeater' | 'Foundation'>('11th');
   const [bulkTargetExamId, setBulkTargetExamId] = useState<string>('');
+  const [bulkAnswerKeyInput, setBulkAnswerKeyInput] = useState('');
   const [isCompressingBulk, setIsCompressingBulk] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
 
   // Quick Assign Modal state
   const [quickAssignModalOpen, setQuickAssignModalOpen] = useState(false);
@@ -135,33 +144,48 @@ export const QuestionBankView: React.FC = () => {
     setEditingQuestion(null);
   };
 
-  const handleBulkFilesSelected = async (files: FileList | null) => {
+  const handleBulkFilesSelected = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return;
     setIsCompressingBulk(true);
+    setBulkProgress({ done: 0, total: files.length });
     try {
-      const nextItems: BulkImageItem[] = [];
-      for (const file of Array.from(files)) {
-        if (!file.type.startsWith('image/')) continue;
-        const processed = await processQuestionImageUpload(file, {
-          examId: bulkTargetExamId || undefined
-        });
-        nextItems.push({
-          id: `bulk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          fileName: file.name,
-          imageUrl: processed.questionImageUrl,
-          imagePath: processed.questionImagePath || processed.serverImageUrl,
-          correctAnswer: 'A',
-          topic: file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ') || 'Mathematics Problem'
-        });
-      }
+      const processed = await processQuestionImagesBatch(
+        files,
+        { examId: bulkTargetExamId || undefined },
+        (done, total) => setBulkProgress({ done, total })
+      );
+      const nextItems: BulkImageItem[] = processed.map(({ file, processed: img }, idx) => ({
+        id: `bulk-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        fileName: file.name,
+        imageUrl: img.questionImageUrl,
+        imagePath: img.questionImagePath || img.serverImageUrl,
+        correctAnswer: 'A',
+        topic: file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || `Question ${idx + 1}`
+      }));
       setBulkItems(prev => [...prev, ...nextItems]);
-      showToast(`Prepared ${nextItems.length} original question image(s).`);
+      showToast(`Prepared ${nextItems.length} question image(s) in order!`);
     } catch (err) {
       console.error('Bulk image upload failed:', err);
       showToast('Some images could not be processed.', 'error');
     } finally {
       setIsCompressingBulk(false);
+      setBulkProgress(null);
+      if (bulkFileInputRef.current) bulkFileInputRef.current.value = '';
     }
+  };
+
+  const handleApplyBulkKeys = () => {
+    const parsed = parseBulkAnswerKeys(bulkAnswerKeyInput, bulkItems.length);
+    if (parsed.length === 0) {
+      showToast('Paste answer keys like A,B,C,D or 1.A 2.B 3.C', 'error');
+      return;
+    }
+    setBulkItems(prev =>
+      prev.map((item, idx) =>
+        parsed[idx] ? { ...item, correctAnswer: parsed[idx] as 'A' | 'B' | 'C' | 'D' } : item
+      )
+    );
+    showToast(`Applied ${parsed.length} answer key(s) in sequence!`);
   };
 
   const handleSaveBulkImages = () => {
@@ -173,21 +197,22 @@ export const QuestionBankView: React.FC = () => {
     const resolvedClass = targetExam?.targetClass || bulkTargetClass;
     const posMarks = targetExam?.positiveMarks || 4;
     const negMarks = targetExam?.negativeMarks !== undefined ? targetExam.negativeMarks : -1;
+    const resolvedTag = normalizeExamTag(targetExam?.examCategory || 'JEE Mains');
 
-    const createdQuestions: Question[] = bulkItems.map((item, idx) =>
-      addQuestion({
+    const createdQuestions: Question[] = addQuestionsBatch(
+      bulkItems.map((item, idx) => ({
         examId: targetExam?.id,
         code: `IMG-Q${questions.length + idx + 1}-${Math.floor(100 + Math.random() * 900)}`,
         subject: 'Mathematics',
-        chapter: item.topic || 'Visual Mathematics Problem',
-        topic: item.topic || 'Visual Mathematics Problem',
-        type: 'single_choice',
-        questionType: 'image',
-        difficulty: 'Moderate',
+        chapter: targetExam?.folderName || item.topic || 'Visual Mathematics Problem',
+        topic: item.topic || targetExam?.folderName || 'Visual Mathematics Problem',
+        type: 'single_choice' as const,
+        questionType: 'image' as const,
+        difficulty: 'Moderate' as const,
         targetClass: resolvedClass as any,
         folderId: targetExam?.folderId,
         folderName: targetExam?.folderName,
-        tag: targetExam?.examCategory || 'JEE',
+        tag: resolvedTag,
         year: `[${new Date().getFullYear()}]`,
         questionText: '',
         questionImageUrl: item.imageUrl,
@@ -205,7 +230,7 @@ export const QuestionBankView: React.FC = () => {
         marksPositive: posMarks,
         marksNegative: negMarks,
         explanation: `Official answer key: Option ${item.correctAnswer}.`
-      })
+      }))
     );
 
     if (targetExam && createdQuestions.length > 0) {
@@ -214,10 +239,11 @@ export const QuestionBankView: React.FC = () => {
 
     showToast(
       targetExam
-        ? `Uploaded ${bulkItems.length} original image question(s) and assigned directly to "${targetExam.title}" (Class ${resolvedClass})!`
-        : `Uploaded ${bulkItems.length} original image question(s) to Class ${resolvedClass} Question Bank!`
+        ? `Uploaded ${bulkItems.length} image question(s) & syncing directly to "${targetExam.title}" (${resolvedTag})!`
+        : `Uploaded ${bulkItems.length} image question(s) to Class ${resolvedClass} Question Bank!`
     );
     setBulkItems([]);
+    setBulkAnswerKeyInput('');
     setBulkModalOpen(false);
   };
 
@@ -267,10 +293,7 @@ export const QuestionBankView: React.FC = () => {
       q.folderName === folderFilter ||
       (selectedFolderObj && q.folderId === selectedFolderObj.id) ||
       folderExamQuestionIds.has(q.id);
-    const matchClass = classFilter === 'All' ||
-      (classFilter === 'CET'
-        ? (q.tag === 'CET' || q.tag?.includes('CET'))
-        : (q.targetClass === classFilter || q.tag?.includes(classFilter)));
+    const matchClass = matchesQuestionCategoryFilter(q, classFilter);
     const matchText = !searchText.trim() ||
       q.questionText.toLowerCase().includes(searchText.toLowerCase()) ||
       q.topic.toLowerCase().includes(searchText.toLowerCase()) ||
@@ -362,20 +385,23 @@ export const QuestionBankView: React.FC = () => {
 
       {/* Filter Row */}
       <div className="bg-white border border-gray-200 rounded p-4 flex flex-wrap items-end gap-3 shadow-2xs">
-        {/* Class Filter */}
-        <div className="min-w-[120px]">
+        {/* Class / Exam Tag Filter */}
+        <div className="min-w-[140px]">
           <label className="block text-[11px] font-medium text-gray-600 mb-1">
-            Target Class
+            Class / Exam Tag
           </label>
           <select
             value={classFilter}
             onChange={e => setClassFilter(e.target.value)}
             className="w-full px-3 py-2 border border-gray-300 rounded text-xs bg-white text-gray-800 focus:outline-none focus:border-blue-600"
           >
-            <option value="All">All Classes</option>
+            <option value="All">All Classes &amp; Tags</option>
             <option value="11th">Class 11th</option>
             <option value="12th">Class 12th</option>
-            <option value="CET">MHT-CET</option>
+            <option value="MHT-CET">MHT-CET</option>
+            <option value="JEE Mains">JEE Mains</option>
+            <option value="JEE Advanced">JEE Advanced</option>
+            <option value="NEET">NEET</option>
             <option value="Repeater">Repeater</option>
             <option value="Foundation">Foundation</option>
           </select>
@@ -508,7 +534,7 @@ export const QuestionBankView: React.FC = () => {
                   </span>
 
                   <span className="px-2 py-0.5 bg-gray-100 text-gray-600 font-mono text-[11px] rounded border border-gray-200">
-                    +{q.marksPositive} / -{Math.abs(q.marksNegative)}
+                    +{q.marksPositive} / {q.marksNegative === 0 ? '0' : `-${Math.abs(q.marksNegative)}`}
                   </span>
                 </div>
 
@@ -654,21 +680,54 @@ export const QuestionBankView: React.FC = () => {
                 className="hidden"
                 onChange={e => handleBulkFilesSelected(e.target.files)}
               />
-              <button
-                type="button"
-                onClick={() => bulkFileInputRef.current?.click()}
-                disabled={isCompressingBulk}
+              <div
+                onDragOver={e => e.preventDefault()}
+                onDrop={e => {
+                  e.preventDefault();
+                  handleBulkFilesSelected(e.dataTransfer.files);
+                }}
+                onClick={() => !isCompressingBulk && bulkFileInputRef.current?.click()}
                 className="w-full py-6 border-2 border-dashed border-blue-300 hover:border-[#002FA7] bg-blue-50/30 rounded-lg text-center cursor-pointer transition flex flex-col items-center space-y-1"
               >
-                <Upload className="w-6 h-6 text-[#002FA7]" />
-                <span className="font-bold text-[#002FA7]">
-                  {isCompressingBulk ? 'Compressing images...' : 'Click to Select Multiple Question Images (PNG, JPG)'}
-                </span>
-                <span className="text-[11px] text-gray-500">Images are auto-compressed for fast mobile loading</span>
-              </button>
+                {isCompressingBulk ? (
+                  <>
+                    <Loader2 className="w-6 h-6 text-[#002FA7] animate-spin" />
+                    <span className="font-bold text-[#002FA7]">
+                      Processing {bulkProgress ? `${bulkProgress.done} / ${bulkProgress.total}` : '...'} images in parallel...
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Upload className="w-6 h-6 text-[#002FA7]" />
+                    <span className="font-bold text-[#002FA7]">
+                      Drop or Click to Select Multiple Question Images (10–100 PNG, JPG)
+                    </span>
+                    <span className="text-[11px] text-gray-500">
+                      Sorted automatically in numeric filename order (1.png, 2.png, ... 50.png) &bull; Instant batch attach
+                    </span>
+                  </>
+                )}
+              </div>
 
               {bulkItems.length > 0 && (
                 <div className="space-y-2.5">
+                  <div className="flex items-center gap-2 bg-slate-50 p-2.5 rounded border border-slate-200">
+                    <KeyRound className="w-4 h-4 text-[#002FA7] shrink-0" />
+                    <input
+                      type="text"
+                      value={bulkAnswerKeyInput}
+                      onChange={e => setBulkAnswerKeyInput(e.target.value)}
+                      placeholder="Quick Answer Keys: paste A,B,C,D... or 1.A 2.B 3.C"
+                      className="flex-1 px-2.5 py-1.5 border border-gray-300 rounded text-xs font-mono bg-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleApplyBulkKeys}
+                      className="px-3 py-1.5 bg-[#002FA7] hover:bg-blue-800 text-white font-bold rounded text-xs cursor-pointer shrink-0"
+                    >
+                      Apply Keys
+                    </button>
+                  </div>
                   {bulkItems.map((item, idx) => (
                     <div key={item.id} className="p-3 border border-gray-200 rounded bg-slate-50 flex items-center gap-3">
                       <img src={item.imageUrl} alt={item.fileName} className="w-20 h-16 object-contain bg-white border border-gray-300 rounded p-0.5 shrink-0" />

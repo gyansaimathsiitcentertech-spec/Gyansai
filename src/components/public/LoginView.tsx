@@ -46,7 +46,7 @@ export const LoginView: React.FC = () => {
         return;
       }
 
-      const result = loginAdmin(password.trim(), username);
+      const result = loginAdmin(password.trim());
       if (!result.success) {
         setErrorMsg(result.error || 'Invalid administrator password.');
       }

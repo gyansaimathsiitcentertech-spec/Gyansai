@@ -21,17 +21,32 @@ import {
   Check,
   Eye,
   Upload,
-  Image as ImageIcon
+  Image as ImageIcon,
+  RefreshCw
 } from 'lucide-react';
 import { Exam, ExamSection, Question } from '../../types';
 import { MathText } from '../../utils/mathRenderer';
 import {
   processQuestionImageUpload,
+  processQuestionImagesBatch,
+  parseBulkAnswerKeys,
+  matchesQuestionCategoryFilter,
+  normalizeExamTag,
+  isLocalBackendApiAvailable,
   getQuestionImageSrc,
   getMeaningfulQuestionText,
   resolveQuestionType
 } from '../../utils/imageCompress';
 import { copyTextToClipboard, generateExamShareUrl, resolveExamQuestions } from '../../utils/examShare';
+
+interface InlineBulkImageItem {
+  id: string;
+  fileName: string;
+  imageUrl: string;
+  imagePath?: string;
+  topic: string;
+  correctAnswer: 'A' | 'B' | 'C' | 'D';
+}
 
 export const ExamManagementView: React.FC = () => {
   const {
@@ -48,12 +63,15 @@ export const ExamManagementView: React.FC = () => {
     updateExam,
     addExam,
     addQuestion,
+    addQuestionsBatch,
     startExamForStudent,
     showToast
   } = usePortal();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'All' | 'Live' | 'Draft'>('All');
+  const [tagFilter, setTagFilter] = useState<'All' | 'JEE Mains' | 'JEE Advanced' | 'MHT-CET' | 'NEET'>('All');
+  const [syncingExamId, setSyncingExamId] = useState<string | null>(null);
   const [editingExam, setEditingExam] = useState<Exam | null>(null);
 
   // Manage Questions Modal state
@@ -68,7 +86,7 @@ export const ExamManagementView: React.FC = () => {
   const [showCreateQuestionInline, setShowCreateQuestionInline] = useState(false);
   const [newQImage, setNewQImage] = useState('');
   const [newQImagePath, setNewQImagePath] = useState('');
-  const [newQTopic, setNewQTopic] = useState('JEE & Entrance Exam Practice');
+  const [newQTopic, setNewQTopic] = useState('');
   const [newQDifficulty, setNewQDifficulty] = useState<'Easy' | 'Moderate' | 'Hard'>('Moderate');
   const [newQCorrectOpt, setNewQCorrectOpt] = useState('A');
   const [newQOptA, setNewQOptA] = useState('Option A');
@@ -76,17 +94,27 @@ export const ExamManagementView: React.FC = () => {
   const [newQOptC, setNewQOptC] = useState('Option C');
   const [newQOptD, setNewQOptD] = useState('Option D');
 
-  // Filter exams based on search and status
+  // Fast Bulk Multi-Image Upload inside Exam Modal
+  const [showBulkUploadInline, setShowBulkUploadInline] = useState(false);
+  const [bulkUploadItems, setBulkUploadItems] = useState<InlineBulkImageItem[]>([]);
+  const [bulkProcessingProgress, setBulkProcessingProgress] = useState<{ done: number; total: number } | null>(null);
+  const [bulkKeysInput, setBulkKeysInput] = useState('');
+  const [isDraggingBulk, setIsDraggingBulk] = useState(false);
+
+  // Filter exams based on search, status, and exam tag
   const filteredExams = exams.filter(e => {
     const matchesSearch = (e.title || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
-                          (e.code || '').toLowerCase().includes(searchQuery.toLowerCase());
+                          (e.code || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
+                          (e.examCategory || '').toLowerCase().includes(searchQuery.toLowerCase());
     const isLive = e.status === 'Live' || e.status === 'Active' || e.status === 'Published';
     const matchesStatus = statusFilter === 'All'
       ? true
       : statusFilter === 'Live'
       ? isLive
       : !isLive;
-    return matchesSearch && matchesStatus;
+    const normalizedTag = normalizeExamTag(e.examCategory);
+    const matchesTag = tagFilter === 'All' || normalizedTag === tagFilter;
+    return matchesSearch && matchesStatus && matchesTag;
   });
 
   const liveCount = exams.filter(e => e.status === 'Live' || e.status === 'Active' || e.status === 'Published').length;
@@ -132,8 +160,8 @@ export const ExamManagementView: React.FC = () => {
   const handleTogglePublish = (exam: Exam) => {
     const isLive = exam.status === 'Live' || exam.status === 'Active' || exam.status === 'Published';
     const nextStatus = isLive ? 'Draft' : 'Live';
-    updateExam(exam.id, { status: nextStatus });
-    showToast(`Exam "${exam.title}" ${isLive ? 'unpublished (moved to Draft)' : 'published (now Live)'}.`);
+    updateExam(exam.id, { status: nextStatus, isPublic: nextStatus !== 'Draft' });
+    showToast(`Exam "${exam.title}" ${isLive ? 'unpublished (moved to Draft)' : 'published (now Live & Public)'}.`);
   };
 
   const handleDelete = (exam: Exam) => {
@@ -144,13 +172,21 @@ export const ExamManagementView: React.FC = () => {
   const handleSaveEdit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingExam) return;
+    const posMarks = editingExam.positiveMarks ?? 4;
+    const negMarks = editingExam.negativeMarks !== undefined ? editingExam.negativeMarks : -1;
+    const resolvedQs = resolveExamQuestions(editingExam, questions);
+    const updatedTotalMarks = resolvedQs.length > 0 ? resolvedQs.length * posMarks : editingExam.totalMarks;
     updateExam(editingExam.id, {
       title: editingExam.title,
       durationMinutes: editingExam.durationMinutes,
       targetClass: editingExam.targetClass,
+      examCategory: normalizeExamTag(editingExam.examCategory),
+      positiveMarks: posMarks,
+      negativeMarks: negMarks,
+      totalMarks: updatedTotalMarks,
       folderName: editingExam.folderName
     });
-    showToast(`Exam "${editingExam.title}" updated.`);
+    showToast(`Exam "${editingExam.title}" updated (${normalizeExamTag(editingExam.examCategory)}, +${posMarks}/${negMarks}).`);
     setEditingExam(null);
   };
 
@@ -168,6 +204,11 @@ export const ExamManagementView: React.FC = () => {
     const is12th = !isCet && ((exam.targetClass || '').includes('12') || (exam.title || '').toLowerCase().includes('12'));
     const defaultClass = isCet ? 'CET' : (is12th ? '12th' : '11th');
     setBankClassFilter(defaultClass);
+    setNewQTopic(exam.folderName || `${normalizeExamTag(exam.examCategory)} Mathematics`);
+    setShowBulkUploadInline(false);
+    setShowCreateQuestionInline(false);
+    setBulkUploadItems([]);
+    setBulkKeysInput('');
 
     // If 0 questions assigned yet, check if questions were uploaded directly into this exam's folder
     if (existingIds.length === 0) {
@@ -186,14 +227,141 @@ export const ExamManagementView: React.FC = () => {
     setBankSubject('All');
   };
 
+  const handleBulkFilesForExam = async (files: FileList | File[] | null) => {
+    if (!files || files.length === 0 || !managingQuestionsExam) return;
+    const total = Array.from(files).filter(f => f.type.startsWith('image/')).length;
+    if (total === 0) {
+      showToast('Please select valid PNG, JPG, JPEG, or WebP image files.', 'error');
+      return;
+    }
+    setBulkProcessingProgress({ done: 0, total });
+    try {
+      const batchResults = await processQuestionImagesBatch(
+        files,
+        { examId: managingQuestionsExam.id },
+        (done, t) => setBulkProcessingProgress({ done, total: t })
+      );
+      const examTag = normalizeExamTag(managingQuestionsExam.examCategory);
+      const newItems: InlineBulkImageItem[] = batchResults.map(({ file, processed }, idx) => ({
+        id: `ebulk-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        fileName: file.name,
+        imageUrl: processed.questionImageUrl,
+        imagePath: processed.questionImagePath || processed.serverImageUrl,
+        topic:
+          file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() ||
+          `${examTag} Question ${bulkUploadItems.length + idx + 1}`,
+        correctAnswer: 'A'
+      }));
+      setBulkUploadItems(prev => [...prev, ...newItems]);
+      showToast(`Ready: ${newItems.length} question image(s) loaded in order!`);
+    } catch (err) {
+      console.error('Bulk image preparation failed:', err);
+      showToast('Some images could not be read.', 'error');
+    } finally {
+      setBulkProcessingProgress(null);
+    }
+  };
+
+  const handleApplyBulkAnswerKeys = () => {
+    if (bulkUploadItems.length === 0) return;
+    const parsed = parseBulkAnswerKeys(bulkKeysInput, bulkUploadItems.length);
+    if (parsed.length === 0) {
+      showToast('Paste answer keys like A,B,C,D or ABCDABCD or 1.A 2.B 3.C', 'error');
+      return;
+    }
+    setBulkUploadItems(prev =>
+      prev.map((item, idx) => ({
+        ...item,
+        correctAnswer: (parsed[idx] as 'A' | 'B' | 'C' | 'D') || item.correctAnswer
+      }))
+    );
+    showToast(`Applied ${parsed.length} answer key(s) automatically!`);
+  };
+
+  const handleSaveBulkImagesToExam = () => {
+    if (!managingQuestionsExam || bulkUploadItems.length === 0) return;
+    const posMarks = managingQuestionsExam.positiveMarks || 4;
+    const negMarks = managingQuestionsExam.negativeMarks !== undefined ? managingQuestionsExam.negativeMarks : -1;
+    const examTag = normalizeExamTag(managingQuestionsExam.examCategory);
+    const targetCls = (managingQuestionsExam.targetClass as any) || '11th';
+
+    const payloadList: Omit<Question, 'id' | 'createdAt'>[] = bulkUploadItems.map((item, idx) => ({
+      examId: managingQuestionsExam.id,
+      code: `${examTag.replace(/[^A-Z]/g, '').slice(0, 4) || 'MATH'}-Q${selectedQuestionIdsForModal.length + idx + 1}-${Math.floor(100 + Math.random() * 900)}`,
+      subject: 'Mathematics',
+      chapter: item.topic || managingQuestionsExam.folderName || `${examTag} Mathematics`,
+      topic: item.topic || managingQuestionsExam.folderName || `${examTag} Mathematics`,
+      type: 'single_choice',
+      questionType: 'image',
+      difficulty: 'Moderate',
+      targetClass: targetCls,
+      folderId: managingQuestionsExam.folderId,
+      folderName: managingQuestionsExam.folderName,
+      tag: examTag,
+      year: `[${new Date().getFullYear()}]`,
+      questionText: '',
+      questionImageUrl: item.imageUrl,
+      questionImagePath: item.imagePath,
+      imageUrl: item.imageUrl,
+      options: [
+        { id: 'opt-1', label: 'A', text: 'Option A' },
+        { id: 'opt-2', label: 'B', text: 'Option B' },
+        { id: 'opt-3', label: 'C', text: 'Option C' },
+        { id: 'opt-4', label: 'D', text: 'Option D' }
+      ],
+      correctAnswer: item.correctAnswer,
+      marks: posMarks,
+      negativeMarks: negMarks,
+      marksPositive: posMarks,
+      marksNegative: negMarks,
+      explanation: `Official answer key: Option ${item.correctAnswer}.`
+    }));
+
+    const createdQs = addQuestionsBatch(payloadList);
+    const createdById = new Map(createdQs.map(q => [q.id, q]));
+    const nextSelected = Array.from(new Set([...selectedQuestionIdsForModal, ...createdQs.map(q => q.id)]));
+    setSelectedQuestionIdsForModal(nextSelected);
+
+    const allChosen = nextSelected
+      .map(id =>
+        createdById.get(id) ||
+        questions.find(q => q.id === id || q.code === id) ||
+        managingQuestionsExam.questions?.find(q => q.id === id || q.code === id)
+      )
+      .filter(Boolean) as Question[];
+
+    const sections: ExamSection[] = [
+      {
+        id: 'sec-1',
+        name: `Mathematics Section (Class ${targetCls})`,
+        subject: 'Mathematics',
+        questionIds: allChosen.map(q => q.id),
+        instructions: `+${posMarks} for correct answer, ${negMarks} for wrong response.`
+      }
+    ];
+    const totalMarks = allChosen.length * posMarks;
+
+    updateExam(managingQuestionsExam.id, {
+      sections,
+      questions: allChosen,
+      totalMarks
+    });
+    setManagingQuestionsExam(prev => prev ? { ...prev, sections, questions: allChosen, totalMarks } : prev);
+    setBulkUploadItems([]);
+    setBulkKeysInput('');
+    setShowBulkUploadInline(false);
+    setModalTab('assigned');
+    showToast(`Added ${createdQs.length} image question(s) to "${managingQuestionsExam.title}" — syncing all ${allChosen.length} Qs to Cloud!`);
+  };
+
   const handleAutoAssign = (targetClass?: string) => {
     const isCet = (managingQuestionsExam?.examCategory || '').toLowerCase().includes('cet');
     const is12th = !isCet && (targetClass?.includes('12') || false);
     const mathQuestions = questions.filter(q => (q.subject || '').toLowerCase() === 'mathematics');
     let filtered = mathQuestions.filter(q => {
-      if (isCet) return q.tag === 'CET';
-      if (is12th) return q.targetClass === '12th' || q.tag?.includes('12th');
-      return q.targetClass === '11th' || q.tag?.includes('11th');
+      if (isCet) return matchesQuestionCategoryFilter(q, 'CET');
+      if (is12th) return matchesQuestionCategoryFilter(q, '12th');
+      return matchesQuestionCategoryFilter(q, '11th');
     });
     if (filtered.length === 0) filtered = mathQuestions;
     const pickedIds = filtered.slice(0, 8).map(q => q.id);
@@ -282,13 +450,15 @@ export const ExamManagementView: React.FC = () => {
       totalMarks
     });
     setManagingQuestionsExam(prev => prev ? { ...prev, sections, questions: allChosen, totalMarks } : prev);
-    try {
-      fetch('/api/sync-exam', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...managingQuestionsExam, sections, questions: allChosen, totalMarks })
-      }).catch(() => {});
-    } catch {}
+    if (isLocalBackendApiAvailable()) {
+      try {
+        fetch('/api/sync-exam', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...managingQuestionsExam, sections, questions: allChosen, totalMarks })
+        }).catch(() => {});
+      } catch {}
+    }
 
     showToast(`Added [${q.code}] directly to Exam "${managingQuestionsExam.title}"!`);
   };
@@ -324,7 +494,8 @@ export const ExamManagementView: React.FC = () => {
 
     const posMarks = managingQuestionsExam.positiveMarks || 4;
     const negMarks = managingQuestionsExam.negativeMarks !== undefined ? managingQuestionsExam.negativeMarks : -1;
-    const resolvedTopic = newQTopic.trim() || 'JEE & Entrance Exam Practice';
+    const examTag = normalizeExamTag(managingQuestionsExam.examCategory);
+    const resolvedTopic = newQTopic.trim() || managingQuestionsExam.folderName || `${examTag} Mathematics`;
 
     const created = addQuestion({
       examId: managingQuestionsExam.id,
@@ -338,7 +509,7 @@ export const ExamManagementView: React.FC = () => {
       targetClass: (managingQuestionsExam.targetClass as any) || '11th',
       folderId: managingQuestionsExam.folderId,
       folderName: managingQuestionsExam.folderName,
-      tag: managingQuestionsExam.examCategory || 'JEE',
+      tag: examTag,
       year: `[${new Date().getFullYear()}]`,
       questionText: '',
       questionImageUrl: newQImage,
@@ -384,13 +555,15 @@ export const ExamManagementView: React.FC = () => {
     });
     setManagingQuestionsExam(prev => prev ? { ...prev, sections, questions: allChosen, totalMarks } : prev);
 
-    try {
-      fetch('/api/sync-exam', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...managingQuestionsExam, sections, questions: allChosen, totalMarks })
-      }).catch(() => {});
-    } catch {}
+    if (isLocalBackendApiAvailable()) {
+      try {
+        fetch('/api/sync-exam', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...managingQuestionsExam, sections, questions: allChosen, totalMarks })
+        }).catch(() => {});
+      } catch {}
+    }
 
     showToast(`Image Question [${created.code}] created and added to Exam "${managingQuestionsExam.title}"!`);
 
@@ -451,54 +624,71 @@ export const ExamManagementView: React.FC = () => {
       }
     ];
 
-    const addedIds: string[] = [];
-    presets.forEach((p, idx) => {
-      const q = addQuestion({
-        code: `IIT-Q${questions.length + idx + 1}-${Math.floor(1000 + Math.random() * 9000)}`,
+    const examTag = normalizeExamTag(managingQuestionsExam.examCategory);
+    const posMarks = managingQuestionsExam.positiveMarks || 4;
+    const negMarks = managingQuestionsExam.negativeMarks !== undefined ? managingQuestionsExam.negativeMarks : -1;
+
+    const createdSamples = addQuestionsBatch(
+      presets.map((p, idx) => ({
+        examId: managingQuestionsExam.id,
+        code: `${examTag.replace(/[^A-Z]/g, '').slice(0, 4) || 'IIT'}-Q${questions.length + idx + 1}-${Math.floor(1000 + Math.random() * 9000)}`,
         subject: 'Mathematics',
+        chapter: p.topic,
         topic: p.topic,
-        type: 'single_choice',
-        difficulty: 'Moderate',
-        tag: 'JEE',
-        year: `[2026]`,
+        type: 'single_choice' as const,
+        difficulty: 'Moderate' as const,
+        targetClass: (managingQuestionsExam.targetClass as any) || '11th',
+        folderId: managingQuestionsExam.folderId,
+        folderName: managingQuestionsExam.folderName,
+        tag: examTag,
+        year: `[${new Date().getFullYear()}]`,
         questionText: p.text,
         options: [
-          { id: 'opt-1', label: '(1)', text: p.optA },
-          { id: 'opt-2', label: '(2)', text: p.optB },
-          { id: 'opt-3', label: '(3)', text: p.optC },
-          { id: 'opt-4', label: '(4)', text: p.optD }
+          { id: 'opt-1', label: 'A', text: p.optA },
+          { id: 'opt-2', label: 'B', text: p.optB },
+          { id: 'opt-3', label: 'C', text: p.optC },
+          { id: 'opt-4', label: 'D', text: p.optD }
         ],
-        correctAnswer: '(1)',
-        marksPositive: 4,
-        marksNegative: -1,
-        explanation: `Standard IIT-JEE result. Correct option is (1).`
-      });
-      addedIds.push(q.id);
-    });
+        correctAnswer: 'A',
+        marks: posMarks,
+        negativeMarks: negMarks,
+        marksPositive: posMarks,
+        marksNegative: negMarks,
+        explanation: `Standard ${examTag} result. Correct option is A.`
+      }))
+    );
 
-    const nextSelected = Array.from(new Set([...selectedQuestionIdsForModal, ...addedIds]));
+    const createdMap = new Map(createdSamples.map(q => [q.id, q]));
+    const nextSelected = Array.from(new Set([...selectedQuestionIdsForModal, ...createdSamples.map(q => q.id)]));
     setSelectedQuestionIdsForModal(nextSelected);
 
-    const allChosen = nextSelected.map(id =>
-      questions.find(item => item.id === id || item.code === id) ||
-      managingQuestionsExam.questions?.find(item => item.id === id || item.code === id)
-    ).filter(Boolean) as Question[];
+    const allChosen = nextSelected
+      .map(id =>
+        createdMap.get(id) ||
+        questions.find(item => item.id === id || item.code === id) ||
+        managingQuestionsExam.questions?.find(item => item.id === id || item.code === id)
+      )
+      .filter(Boolean) as Question[];
+
+    const sections: ExamSection[] = [
+      {
+        id: 'sec-1',
+        name: 'Mathematics Section',
+        subject: 'Mathematics',
+        questionIds: allChosen.map(item => item.id),
+        instructions: `+${posMarks} for correct answer, ${negMarks} for wrong response.`
+      }
+    ];
+    const totalMarks = allChosen.length * posMarks;
 
     updateExam(managingQuestionsExam.id, {
-      sections: [
-        {
-          id: 'sec-1',
-          name: 'Mathematics Section',
-          subject: 'Mathematics',
-          questionIds: allChosen.map(item => item.id),
-          instructions: `+4 for correct answer, -1 for wrong response.`
-        }
-      ],
+      sections,
       questions: allChosen,
-      totalMarks: allChosen.length * 4
+      totalMarks
     });
+    setManagingQuestionsExam(prev => prev ? { ...prev, sections, questions: allChosen, totalMarks } : prev);
 
-    showToast(`Added 5 new IIT-JEE Mathematics practice questions directly to this exam!`);
+    showToast(`Added 5 new ${examTag} Mathematics practice questions directly to this exam!`);
     setModalTab('assigned');
   };
 
@@ -542,20 +732,22 @@ export const ExamManagementView: React.FC = () => {
       totalMarks: updatedTotalMarks
     });
 
-    try {
-      fetch('/api/sync-exam', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...managingQuestionsExam,
-          sections,
-          questions: chosenQuestions,
-          totalMarks: updatedTotalMarks
-        })
-      }).catch(() => {});
-    } catch {}
+    if (isLocalBackendApiAvailable()) {
+      try {
+        fetch('/api/sync-exam', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...managingQuestionsExam,
+            sections,
+            questions: chosenQuestions,
+            totalMarks: updatedTotalMarks
+          })
+        }).catch(() => {});
+      } catch {}
+    }
 
-    showToast(`Exam "${managingQuestionsExam.title}" synced with ${chosenQuestions.length} questions for Class ${managingQuestionsExam.targetClass || '11th'}.`);
+    showToast(`Saving & syncing ${chosenQuestions.length} questions for "${managingQuestionsExam.title}" to Cloud...`);
     setManagingQuestionsExam(null);
   };
 
@@ -566,19 +758,10 @@ export const ExamManagementView: React.FC = () => {
       const matchSearch = !query ||
         q.questionText.toLowerCase().includes(query) ||
         q.code.toLowerCase().includes(query) ||
-        (q.topic && q.topic.toLowerCase().includes(query));
+        (q.topic && q.topic.toLowerCase().includes(query)) ||
+        (q.tag && q.tag.toLowerCase().includes(query));
 
-      let matchClass = true;
-      const cls = (q.targetClass || '').toLowerCase();
-      const tag = (q.tag || '').toLowerCase();
-      if (bankClassFilter === '11th') {
-        matchClass = cls.includes('11') || tag.includes('11');
-      } else if (bankClassFilter === '12th') {
-        matchClass = cls.includes('12') || tag.includes('12');
-      } else if (bankClassFilter === 'CET') {
-        matchClass = cls.includes('cet') || tag.includes('cet');
-      }
-
+      const matchClass = matchesQuestionCategoryFilter(q, bankClassFilter);
       return matchSub && matchSearch && matchClass;
     });
   }, [questions, bankSearch, bankSubject, bankClassFilter]);
@@ -638,32 +821,53 @@ export const ExamManagementView: React.FC = () => {
         </div>
       </div>
 
-      {/* Clean Search & Status Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-gray-200 pb-3">
-        <div className="relative max-w-sm w-full">
-          <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-2.5" />
-          <input
-            type="text"
-            placeholder="Search exams by title or code..."
-            value={searchQuery}
-            onChange={e => setSearchQuery(e.target.value)}
-            className="w-full pl-8 pr-3 py-1.5 bg-white border border-gray-300 rounded text-xs text-gray-900 focus:outline-none focus:border-[#002FA7]"
-          />
+      {/* Clean Search, Exam Tag & Status Bar */}
+      <div className="space-y-2.5 border-b border-gray-200 pb-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="relative max-w-sm w-full">
+            <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-2.5" />
+            <input
+              type="text"
+              placeholder="Search exams by title, code, or tag..."
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              className="w-full pl-8 pr-3 py-1.5 bg-white border border-gray-300 rounded text-xs text-gray-900 focus:outline-none focus:border-[#002FA7]"
+            />
+          </div>
+
+          <div className="flex items-center space-x-2">
+            {(['All', 'Live', 'Draft'] as const).map(tab => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setStatusFilter(tab)}
+                className={`px-3 py-1 rounded text-xs font-semibold cursor-pointer transition ${
+                  statusFilter === tab
+                    ? 'bg-[#002FA7] text-white shadow-2xs'
+                    : 'bg-white border border-gray-200 text-gray-600 hover:bg-gray-50'
+                }`}
+              >
+                {tab}
+              </button>
+            ))}
+          </div>
         </div>
 
-        <div className="flex items-center space-x-2">
-          {(['All', 'Live', 'Draft'] as const).map(tab => (
+        {/* Exam Tag Filter Row */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-mono font-bold text-gray-500 uppercase mr-1">Exam Tag:</span>
+          {(['All', 'JEE Mains', 'JEE Advanced', 'MHT-CET', 'NEET'] as const).map(tag => (
             <button
-              key={tab}
+              key={tag}
               type="button"
-              onClick={() => setStatusFilter(tab)}
-              className={`px-3 py-1 rounded text-xs font-semibold cursor-pointer transition ${
-                statusFilter === tab
-                  ? 'bg-[#002FA7] text-white shadow-2xs'
-                  : 'bg-white border border-gray-200 text-gray-600 hover:bg-gray-50'
+              onClick={() => setTagFilter(tag)}
+              className={`px-2.5 py-0.5 rounded text-[11px] font-semibold cursor-pointer transition ${
+                tagFilter === tag
+                  ? 'bg-slate-900 text-white'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
               }`}
             >
-              {tab}
+              {tag === 'All' ? 'All Tags' : tag}
             </button>
           ))}
         </div>
@@ -742,7 +946,9 @@ export const ExamManagementView: React.FC = () => {
                       <span className="text-[11px] text-gray-400">&bull;</span>
                       <span className="text-[11px] text-gray-500 font-mono">{card.durationMinutes || 60} mins</span>
                       <span className="text-[11px] text-gray-400">&bull;</span>
-                      <span className="text-[11px] text-gray-500 font-mono">{card.examCategory || 'IIT-JEE'}</span>
+                      <span className="px-1.5 py-0.5 bg-slate-100 text-slate-700 border border-slate-200 rounded text-[10px] font-mono font-bold">
+                        {normalizeExamTag(card.examCategory)} (+{card.positiveMarks ?? 4}/{card.negativeMarks ?? -1})
+                      </span>
                     </div>
                   </div>
 
@@ -893,15 +1099,46 @@ export const ExamManagementView: React.FC = () => {
                       <button
                         type="button"
                         onClick={async () => {
+                          if (!firebaseAdminEmail) {
+                            const res = await signInAdminWithGoogle();
+                            if (!res.success && res.error) {
+                              showToast(res.error, 'error');
+                              return;
+                            }
+                          }
+                          setSyncingExamId(card.id);
+                          try {
+                            const resolvedQs = resolveExamQuestions(card, questions);
+                            await syncSingleExamToCloud(
+                              { ...card, questions: resolvedQs },
+                              { notifySuccess: true }
+                            );
+                          } finally {
+                            setSyncingExamId(null);
+                          }
+                        }}
+                        disabled={syncingExamId === card.id}
+                        className="py-1 px-2.5 bg-indigo-50 border border-indigo-200 text-indigo-800 hover:bg-indigo-100 rounded flex items-center space-x-1 text-xs font-bold cursor-pointer transition disabled:opacity-60"
+                        title="Push all assigned questions & images of this exam to Cloud right now"
+                      >
+                        <RefreshCw className={`w-3 h-3 text-indigo-700 ${syncingExamId === card.id ? 'animate-spin' : ''}`} />
+                        <span>{syncingExamId === card.id ? 'Syncing...' : 'Sync Cloud'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={async () => {
                           const resolvedQs = resolveExamQuestions(card, questions);
                           const origin = typeof window !== 'undefined' ? window.location.origin : 'https://ais-pre-f7jpkmgt4fqk7n2ogmc4x2-740969633609.asia-southeast1.run.app';
                           const cbtUrl = generateExamShareUrl(card, resolvedQs, origin, 'cbt');
                           const payloadExam = { ...card, questions: resolvedQs };
-                          fetch('/api/sync-exam', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify(payloadExam)
-                          }).catch(() => {});
+                          if (isLocalBackendApiAvailable()) {
+                            fetch('/api/sync-exam', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify(payloadExam)
+                            }).catch(() => {});
+                          }
                           if (firebaseAdminEmail) {
                             syncSingleExamToCloud(payloadExam).catch(() => {});
                           }
@@ -992,6 +1229,64 @@ export const ExamManagementView: React.FC = () => {
                 </div>
               </div>
 
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    Exam Tag
+                  </label>
+                  <select
+                    value={normalizeExamTag(editingExam.examCategory)}
+                    onChange={e => {
+                      const nextTag = e.target.value;
+                      const isCet = nextTag === 'MHT-CET';
+                      setEditingExam({
+                        ...editingExam,
+                        examCategory: nextTag,
+                        positiveMarks: isCet ? 2 : 4,
+                        negativeMarks: isCet ? 0 : -1
+                      });
+                    }}
+                    className="w-full px-2.5 py-2 border border-gray-300 rounded text-xs text-gray-900 bg-white"
+                  >
+                    <option value="JEE Mains">JEE Mains</option>
+                    <option value="JEE Advanced">JEE Advanced</option>
+                    <option value="MHT-CET">MHT-CET</option>
+                    <option value="NEET">NEET</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    Correct (+)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="20"
+                    value={editingExam.positiveMarks ?? 4}
+                    onChange={e => setEditingExam({ ...editingExam, positiveMarks: parseInt(e.target.value) || 4 })}
+                    className="w-full px-2.5 py-2 border border-gray-300 rounded text-xs text-gray-900"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    Wrong (0 or -)
+                  </label>
+                  <input
+                    type="number"
+                    max="0"
+                    min="-10"
+                    value={editingExam.negativeMarks ?? -1}
+                    onChange={e => {
+                      const raw = parseInt(e.target.value);
+                      setEditingExam({ ...editingExam, negativeMarks: Number.isFinite(raw) ? (raw > 0 ? -raw : raw) : 0 });
+                    }}
+                    className="w-full px-2.5 py-2 border border-gray-300 rounded text-xs text-gray-900"
+                  />
+                </div>
+              </div>
+
               <div>
                 <label className="block text-xs font-semibold text-gray-700 mb-1">
                   Folder Name
@@ -1068,7 +1363,7 @@ export const ExamManagementView: React.FC = () => {
                 </span>
                 <span className="text-gray-400">&bull;</span>
                 <span className="text-gray-500 font-mono text-[11px]">
-                  Scheme: +{managingQuestionsExam.positiveMarks || 4} / {managingQuestionsExam.negativeMarks || -1}
+                  Scheme: +{managingQuestionsExam.positiveMarks ?? 4} / {managingQuestionsExam.negativeMarks ?? -1} &bull; Tag: <strong>{normalizeExamTag(managingQuestionsExam.examCategory)}</strong>
                 </span>
               </div>
 
@@ -1081,7 +1376,7 @@ export const ExamManagementView: React.FC = () => {
                   title="Auto-assign recommended Mathematics questions for this class"
                 >
                   <Sparkles className="w-3 h-3 text-blue-600" />
-                  <span>Auto-Assign Class {managingQuestionsExam.targetClass || '11th'} Math (8 Qs)</span>
+                  <span>Auto-Assign {normalizeExamTag(managingQuestionsExam.examCategory)} (8 Qs)</span>
                 </button>
 
                 <button
@@ -1096,7 +1391,7 @@ export const ExamManagementView: React.FC = () => {
               </div>
             </div>
 
-            {/* Tabs Row with prominent + Add More Questions Button */}
+            {/* Tabs Row with prominent Bulk Image Upload & + Create Question Button */}
             <div className="flex flex-wrap items-center justify-between border-b border-gray-200 px-6 pt-2 bg-white gap-2">
               <div className="flex">
                 <button
@@ -1127,38 +1422,199 @@ export const ExamManagementView: React.FC = () => {
               </div>
 
               {/* Action Buttons in Header */}
-              <div className="flex items-center space-x-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setShowCreateQuestionInline(prev => !prev)}
-                  className="mb-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-bold text-xs rounded-md flex items-center space-x-1.5 cursor-pointer shadow-xs transition"
-                  title="Create a new question and attach directly to this exam"
+                  onClick={() => {
+                    setShowBulkUploadInline(prev => !prev);
+                    setShowCreateQuestionInline(false);
+                  }}
+                  className="mb-1.5 px-3 py-1.5 bg-[#002FA7] hover:bg-blue-800 active:scale-95 text-white font-bold text-xs rounded-md flex items-center space-x-1.5 cursor-pointer shadow-xs transition"
+                  title="Select 10, 25, or 50 question images at once and assign directly to this exam"
                 >
-                  <Plus className="w-4 h-4 stroke-[3]" />
-                  <span>+ Create Question with Image</span>
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Bulk Upload Images (Fast)</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => {
-                    setModalTab('bank');
-                    setShowCreateQuestionInline(false);
+                    setShowCreateQuestionInline(prev => !prev);
+                    setShowBulkUploadInline(false);
                   }}
-                  className={`mb-1.5 px-3 py-1.5 border font-bold text-xs rounded-md flex items-center space-x-1.5 cursor-pointer shadow-xs transition ${
-                    modalTab === 'bank'
-                      ? 'bg-blue-50 border-[#002FA7] text-[#002FA7]'
-                      : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'
-                  }`}
-                  title="Add more questions from question bank"
+                  className="mb-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-bold text-xs rounded-md flex items-center space-x-1.5 cursor-pointer shadow-xs transition"
+                  title="Create a single question and attach directly to this exam"
                 >
-                  <ListPlus className="w-4 h-4" />
-                  <span>Browse Bank ({filteredBankQuestions.length})</span>
+                  <Plus className="w-4 h-4 stroke-[3]" />
+                  <span>Single Image</span>
                 </button>
               </div>
             </div>
 
             {/* Modal Body Scroll Area */}
             <div className="p-6 overflow-y-auto flex-1 space-y-3 bg-slate-50/50">
+              {/* Fast Multi-Image Bulk Upload Panel */}
+              {showBulkUploadInline && (
+                <div className="bg-white border-2 border-[#002FA7] rounded-xl p-4 sm:p-5 shadow-lg space-y-3.5 mb-4">
+                  <div className="flex items-center justify-between border-b border-gray-200 pb-2.5">
+                    <div className="flex items-center space-x-2">
+                      <Upload className="w-4 h-4 text-[#002FA7]" />
+                      <h3 className="font-extrabold text-sm text-gray-900">
+                        Fast Bulk Image Upload → {managingQuestionsExam.title}
+                      </h3>
+                      <span className="px-2 py-0.5 bg-blue-50 text-[#002FA7] border border-blue-200 rounded font-mono text-[10px] font-bold">
+                        {normalizeExamTag(managingQuestionsExam.examCategory)} &bull; +{managingQuestionsExam.positiveMarks ?? 4}/{managingQuestionsExam.negativeMarks ?? -1}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowBulkUploadInline(false)}
+                      className="text-gray-400 hover:text-gray-700 cursor-pointer p-1"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {/* Multi-file Drag & Drop Zone */}
+                  <div
+                    onDragOver={e => {
+                      e.preventDefault();
+                      setIsDraggingBulk(true);
+                    }}
+                    onDragLeave={() => setIsDraggingBulk(false)}
+                    onDrop={e => {
+                      e.preventDefault();
+                      setIsDraggingBulk(false);
+                      handleBulkFilesForExam(e.dataTransfer.files);
+                    }}
+                    className={`border-2 border-dashed rounded-xl p-5 text-center transition ${
+                      isDraggingBulk
+                        ? 'border-[#002FA7] bg-blue-100/60'
+                        : 'border-blue-300 bg-blue-50/30 hover:bg-blue-50/60'
+                    }`}
+                  >
+                    <input
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      id="exam-inline-bulk-upload"
+                      className="hidden"
+                      onChange={e => {
+                        handleBulkFilesForExam(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                    <label htmlFor="exam-inline-bulk-upload" className="cursor-pointer flex flex-col items-center space-y-1.5">
+                      <div className="w-10 h-10 rounded-full bg-[#002FA7] text-white flex items-center justify-center shadow-xs">
+                        <Upload className="w-5 h-5" />
+                      </div>
+                      <span className="text-sm font-extrabold text-[#002FA7]">
+                        {bulkProcessingProgress
+                          ? `Loading images (${bulkProcessingProgress.done}/${bulkProcessingProgress.total})...`
+                          : 'Click or Drag & Drop 10–100 Question Images at Once'}
+                      </span>
+                      <span className="text-[11px] text-gray-500">
+                        Auto-sorted numerically (Q1, Q2, ... Q50) &bull; Instant browser loading &bull; Syncs directly to Cloud
+                      </span>
+                    </label>
+                  </div>
+
+                  {bulkUploadItems.length > 0 && (
+                    <>
+                      {/* Quick Answer Key Paste Bar */}
+                      <div className="p-2.5 bg-emerald-50/70 border border-emerald-200 rounded-lg flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] font-bold text-emerald-900 shrink-0">
+                          Quick Answer Keys ({bulkUploadItems.length} Qs):
+                        </span>
+                        <input
+                          type="text"
+                          value={bulkKeysInput}
+                          onChange={e => setBulkKeysInput(e.target.value)}
+                          placeholder="Paste e.g. A,B,C,D,A... or ABCD... or 1.A 2.B 3.C"
+                          className="flex-1 min-w-[200px] px-2.5 py-1.5 bg-white border border-emerald-300 rounded text-xs font-mono"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleApplyBulkAnswerKeys}
+                          className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded text-[11px] cursor-pointer"
+                        >
+                          Apply Keys
+                        </button>
+                      </div>
+
+                      {/* Compact Preview Grid with 1-Click Key Toggle */}
+                      <div className="max-h-60 overflow-y-auto space-y-2 pr-1">
+                        {bulkUploadItems.map((item, idx) => (
+                          <div
+                            key={item.id}
+                            className="p-2 bg-slate-50 border border-gray-200 rounded-lg flex items-center gap-3"
+                          >
+                            <span className="w-6 h-6 rounded bg-[#002FA7] text-white font-mono font-bold text-[10px] flex items-center justify-center shrink-0">
+                              {selectedQuestionIdsForModal.length + idx + 1}
+                            </span>
+                            <img
+                              src={item.imageUrl}
+                              alt={item.fileName}
+                              className="w-24 h-12 object-contain bg-white border border-gray-300 rounded p-0.5 shrink-0"
+                            />
+                            <div className="flex-1 min-w-0">
+                              <div className="text-[11px] font-semibold text-gray-800 truncate">{item.fileName}</div>
+                              <div className="flex items-center space-x-1.5 mt-1">
+                                <span className="text-[10px] font-bold text-gray-500">Key:</span>
+                                {(['A', 'B', 'C', 'D'] as const).map(opt => (
+                                  <button
+                                    key={opt}
+                                    type="button"
+                                    onClick={() =>
+                                      setBulkUploadItems(prev =>
+                                        prev.map((it, i) => (i === idx ? { ...it, correctAnswer: opt } : it))
+                                      )
+                                    }
+                                    className={`px-2 py-0.5 rounded font-bold text-[10px] cursor-pointer ${
+                                      item.correctAnswer === opt
+                                        ? 'bg-emerald-600 text-white'
+                                        : 'bg-white border border-gray-300 text-gray-700 hover:bg-gray-100'
+                                    }`}
+                                  >
+                                    {opt}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setBulkUploadItems(prev => prev.filter((_, i) => i !== idx))}
+                              className="p-1 text-red-500 hover:bg-red-50 rounded cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="flex items-center justify-between pt-2 border-t border-gray-200">
+                        <button
+                          type="button"
+                          onClick={() => setBulkUploadItems([])}
+                          className="text-red-600 hover:underline font-semibold text-[11px] cursor-pointer"
+                        >
+                          Clear Selected ({bulkUploadItems.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleSaveBulkImagesToExam}
+                          disabled={Boolean(bulkProcessingProgress)}
+                          className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 text-white font-extrabold rounded-md flex items-center space-x-1.5 cursor-pointer shadow-xs"
+                        >
+                          <CheckCircle2 className="w-4 h-4" />
+                          <span>Attach All {bulkUploadItems.length} Images & Sync to Cloud</span>
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
               {/* Inline Create & Attach Question Form */}
               {showCreateQuestionInline && (
                 <div className="bg-white border-2 border-[#002FA7] rounded-xl p-5 shadow-lg space-y-4 mb-4 animate-in fade-in zoom-in-95 duration-150">
@@ -1650,7 +2106,7 @@ export const ExamManagementView: React.FC = () => {
                             : 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100'
                         }`}
                       >
-                        Class 11th Math ({questions.filter(q => q.targetClass === '11th' || q.tag?.includes('11th')).length})
+                        Class 11th Math ({questions.filter(q => matchesQuestionCategoryFilter(q, '11th')).length})
                       </button>
                       <button
                         type="button"
@@ -1661,7 +2117,7 @@ export const ExamManagementView: React.FC = () => {
                             : 'bg-purple-50 text-purple-800 border border-purple-200 hover:bg-purple-100'
                         }`}
                       >
-                        Class 12th Math ({questions.filter(q => q.targetClass === '12th' || q.tag?.includes('12th')).length})
+                        Class 12th Math ({questions.filter(q => matchesQuestionCategoryFilter(q, '12th')).length})
                       </button>
                       <button
                         type="button"
@@ -1672,7 +2128,7 @@ export const ExamManagementView: React.FC = () => {
                             : 'bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100'
                         }`}
                       >
-                        MHT-CET Math ({questions.filter(q => q.tag === 'CET').length})
+                        MHT-CET Math ({questions.filter(q => matchesQuestionCategoryFilter(q, 'CET')).length})
                       </button>
                     </div>
                   </div>

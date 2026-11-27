@@ -1,9 +1,10 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { usePortal } from '../../context/PortalContext';
-import { Share2, X, Copy, Check, MessageSquare, Mail, QrCode, ExternalLink, Download, Play, FileText, Sparkles, AlertCircle } from 'lucide-react';
+import { Share2, X, Copy, Check, MessageSquare, Mail, QrCode, ExternalLink, Download, Play, FileText, AlertCircle, RefreshCw } from 'lucide-react';
 import QRCode from 'qrcode';
-import { Question } from '../../types';
 import { resolveExamQuestions, generateExamShareUrl, getShareUrlImageStatus, copyTextToClipboard } from '../../utils/examShare';
+import { isLocalBackendApiAvailable } from '../../utils/imageCompress';
+import type { ExamSyncResult } from '../../utils/firestoreSync';
 
 export const ShareExamModal: React.FC = () => {
   const {
@@ -22,7 +23,9 @@ export const ShareExamModal: React.FC = () => {
   const [shareType, setShareType] = useState<'cbt' | 'overview'>('cbt');
   const [copied, setCopied] = useState<string | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
-  const [syncStatus, setSyncStatus] = useState<'syncing' | 'synced' | 'error'>('syncing');
+  const [syncStatus, setSyncStatus] = useState<'syncing' | 'synced' | 'partial' | 'error'>('syncing');
+  const [cloudSyncResult, setCloudSyncResult] = useState<ExamSyncResult | null>(null);
+  const [isManualSyncing, setIsManualSyncing] = useState(false);
 
   const currentExam = useMemo(() => {
     if (!activeExamIdForShare) return null;
@@ -70,47 +73,58 @@ export const ShareExamModal: React.FC = () => {
   // Short URLs are already compact enough for high-speed smartphone QR scanning
   const qrTargetUrl = activeUrl;
 
-  // Sync exam and all questions + original images to server store and Firestore so short links resolve across devices
-  useEffect(() => {
+  const runSync = useCallback(async (manual = false) => {
     if (!currentExam) return;
-    let cancelled = false;
+    if (manual) setIsManualSyncing(true);
     setSyncStatus('syncing');
 
     const payloadExam = {
       ...currentExam,
+      isPublic: currentExam.status !== 'Draft',
       questions: relevantQuestions
     };
 
-    const syncAll = async () => {
-      let ok = false;
+    let localOk = false;
+    if (isLocalBackendApiAvailable()) {
       try {
         const res = await fetch('/api/sync-exam', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payloadExam)
         });
-        if (res.ok) ok = true;
+        if (res.ok) localOk = true;
       } catch {
-        // Static/Vercel runtime may rely on Firestore
+        // Ignore on static/serverless hosts
       }
-      if (firebaseAdminEmail) {
-        try {
-          await syncSingleExamToCloud(payloadExam);
-          ok = true;
-        } catch {
-          // Handled inside syncSingleExamToCloud
-        }
-      }
-      if (!cancelled) {
-        setSyncStatus(ok ? 'synced' : 'error');
-      }
-    };
+    }
 
-    syncAll();
-    return () => {
-      cancelled = true;
-    };
-  }, [currentExam, relevantQuestions, firebaseAdminEmail]);
+    if (firebaseAdminEmail) {
+      const cloudRes = await syncSingleExamToCloud(payloadExam, { notifySuccess: manual });
+      setCloudSyncResult(cloudRes);
+      if (cloudRes) {
+        if (cloudRes.failedCount === 0 && cloudRes.syncedCount === cloudRes.totalCount) {
+          setSyncStatus('synced');
+        } else if (cloudRes.syncedCount > 0) {
+          setSyncStatus('partial');
+        } else {
+          setSyncStatus(localOk ? 'partial' : 'error');
+        }
+      } else {
+        setSyncStatus(localOk ? 'partial' : 'error');
+      }
+    } else {
+      setCloudSyncResult(null);
+      setSyncStatus(localOk ? 'synced' : 'error');
+    }
+
+    if (manual) setIsManualSyncing(false);
+  }, [currentExam, relevantQuestions, firebaseAdminEmail, syncSingleExamToCloud]);
+
+  // Sync exam and all questions + original images to Firestore (and local dev server if available) so short links resolve across devices
+  useEffect(() => {
+    if (!currentExam) return;
+    runSync(false);
+  }, [currentExam, relevantQuestions.length, firebaseAdminEmail, runSync]);
 
   useEffect(() => {
     // Generate an ultra-scannable, high-contrast QR code compliant with ISO/IEC 18004
@@ -152,7 +166,7 @@ export const ShareExamModal: React.FC = () => {
         `📝 *Exam:* ${currentExam.title}\n` +
         `📌 *Code:* ${currentExam.code}\n` +
         `⏱️ *Duration:* ${currentExam.durationMinutes} Minutes\n` +
-        `🏆 *Marking:* +${currentExam.positiveMarks || 4} / ${currentExam.negativeMarks || -1}\n` +
+        `🏆 *Marking:* +${currentExam.positiveMarks || 4} / ${currentExam.negativeMarks ?? -1}\n` +
         `👥 *Class:* Class ${currentExam.targetClass || '11th'}\n\n` +
         `⚡ *Direct Link to Start Online CBT Test:*\n${cbtShareUrl}\n\n` +
         `_Tap the link to open the CBT examination directly on mobile or laptop._`
@@ -248,16 +262,43 @@ export const ShareExamModal: React.FC = () => {
               </div>
             </div>
 
-            <p className="text-gray-500 font-mono text-[11px] flex flex-wrap items-center gap-x-1.5 gap-y-1">
-              <span>Duration: {currentExam.durationMinutes} mins &bull; Scheme: +{currentExam.positiveMarks || 4} / {currentExam.negativeMarks || -1} &bull;</span>
-              <span className={relevantQuestions.length === 0 ? "text-amber-700 font-bold bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200" : "text-[#002FA7] font-bold"}>
-                {relevantQuestions.length} Questions
-              </span>
-              <span>&bull;</span>
-              <span className={syncStatus === 'synced' ? 'text-emerald-700 font-bold' : syncStatus === 'syncing' ? 'text-blue-700 font-semibold' : 'text-amber-700 font-semibold'}>
-                {syncStatus === 'syncing' ? 'Syncing paper...' : syncStatus === 'synced' ? 'Short link ready' : 'Local browser only'}
-              </span>
-            </p>
+            <div className="text-gray-500 font-mono text-[11px] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                <span>Duration: {currentExam.durationMinutes} mins &bull; Scheme: +{currentExam.positiveMarks || 4} / {currentExam.negativeMarks ?? -1} &bull;</span>
+                <span className={relevantQuestions.length === 0 ? "text-amber-700 font-bold bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200" : "text-[#002FA7] font-bold"}>
+                  {relevantQuestions.length} Questions
+                </span>
+                <span>&bull;</span>
+                <span className={
+                  syncStatus === 'synced'
+                    ? 'text-emerald-700 font-bold'
+                    : syncStatus === 'syncing'
+                    ? 'text-blue-700 font-semibold'
+                    : 'text-amber-700 font-bold'
+                }>
+                  {syncStatus === 'syncing'
+                    ? `Syncing ${relevantQuestions.length} Qs to Cloud...`
+                    : syncStatus === 'synced'
+                    ? cloudSyncResult
+                      ? `✓ ${cloudSyncResult.syncedCount}/${cloudSyncResult.totalCount} Qs Synced to Cloud`
+                      : 'Short link ready'
+                    : syncStatus === 'partial' && cloudSyncResult
+                    ? `⚠ Synced ${cloudSyncResult.syncedCount}/${cloudSyncResult.totalCount} Qs`
+                    : 'Not synced to Cloud yet'}
+                </span>
+              </div>
+              {firebaseAdminEmail && (
+                <button
+                  type="button"
+                  disabled={isManualSyncing || syncStatus === 'syncing'}
+                  onClick={() => runSync(true)}
+                  className="px-2 py-0.5 bg-white hover:bg-emerald-50 border border-emerald-300 text-emerald-700 rounded text-[10px] font-bold flex items-center space-x-1 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-2.5 h-2.5 ${isManualSyncing || syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
+                  <span>Sync Now</span>
+                </button>
+              )}
+            </div>
           </div>
 
           {relevantQuestions.length === 0 && (

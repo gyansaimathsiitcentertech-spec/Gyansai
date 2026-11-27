@@ -9,7 +9,6 @@ import {
   Sparkles,
   ArrowRight,
   GraduationCap,
-  CheckCircle,
   ExternalLink,
   ChevronRight,
   Phone,
@@ -37,6 +36,8 @@ export const LandingPage: React.FC = () => {
     setAuthModalTab,
     requestAdminAccess
   } = usePortal();
+
+  const brandColor = settings?.primaryColor?.trim() || '#002FA7';
 
   const [showAdmissionsModal, setShowAdmissionsModal] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -125,7 +126,8 @@ export const LandingPage: React.FC = () => {
             <button
               type="button"
               onClick={() => handleOpenLogin('admin')}
-              className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 text-white font-semibold rounded cursor-pointer transition shadow-2xs"
+              style={{ backgroundColor: brandColor }}
+              className="px-4 py-2 hover:opacity-90 text-white font-semibold rounded cursor-pointer transition shadow-2xs"
             >
               Admin
             </button>
@@ -244,7 +246,8 @@ export const LandingPage: React.FC = () => {
               <button
                 type="button"
                 onClick={handleStartMock}
-                className="px-7 py-3.5 bg-[#002FA7] hover:bg-blue-800 text-white font-semibold text-sm rounded flex items-center space-x-2 cursor-pointer shadow-xs transition"
+                style={{ backgroundColor: brandColor }}
+                className="px-7 py-3.5 hover:opacity-90 text-white font-semibold text-sm rounded flex items-center space-x-2 cursor-pointer shadow-xs transition"
               >
                 <span>{settings?.primaryCTA?.trim() || 'Start Free Mock Test'}</span>
                 <ArrowRight className="w-4 h-4" />

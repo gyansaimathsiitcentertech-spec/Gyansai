@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { usePortal } from '../../context/PortalContext';
-import { ShieldAlert, Lock, Eye, EyeOff, X, KeyRound, CheckCircle2, ArrowRight } from 'lucide-react';
+import { ShieldAlert, Eye, EyeOff, X, KeyRound, CheckCircle2, ArrowRight } from 'lucide-react';
 import { InstituteLogo } from './InstituteLogo';
 
 export const AdminLoginModal: React.FC = () => {
@@ -8,13 +8,21 @@ export const AdminLoginModal: React.FC = () => {
     adminLoginModalOpen,
     setAdminLoginModalOpen,
     loginAdmin,
-    signInAdminWithGoogle
+    signInAdminWithGoogle,
+    settings
   } = usePortal();
 
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+
+  useEffect(() => {
+    if (adminLoginModalOpen) {
+      setPassword('');
+      setErrorMsg('');
+    }
+  }, [adminLoginModalOpen]);
 
   if (!adminLoginModalOpen) return null;
 
@@ -69,13 +77,13 @@ export const AdminLoginModal: React.FC = () => {
 
           <div className="flex items-center space-x-3">
             <InstituteLogo
-              className="w-10 h-10 rounded border border-blue-400/30 shadow-xs"
+              className="w-10 h-10 rounded border border-white/20 shadow-xs"
               imgClassName="max-h-10 max-w-10 object-contain rounded"
               fallbackType="grid"
             />
             <div>
-              <div className="text-[10px] font-mono tracking-widest text-blue-400 uppercase font-semibold">
-                // SECURE FACULTY GATE
+              <div className="text-[10px] font-mono tracking-widest text-emerald-400 uppercase font-semibold">
+                // RESTRICTED ADMIN GATE
               </div>
               <h2 className="text-lg font-bold text-white tracking-tight leading-snug">
                 Admin Console Login
@@ -84,7 +92,7 @@ export const AdminLoginModal: React.FC = () => {
           </div>
 
           <p className="text-xs text-slate-300 mt-2.5 leading-relaxed">
-            Administrative access is restricted to Gyansai Maths IIT Center faculty &amp; management.
+            Sign in with Google Cloud Sync or enter the administrator password to access {settings?.instituteName || 'Gyansai Maths IIT Center'}.
           </p>
         </div>
 
@@ -95,39 +103,26 @@ export const AdminLoginModal: React.FC = () => {
             type="button"
             onClick={handleGoogleLogin}
             disabled={isLoading}
-            className="w-full py-2.5 px-4 bg-white border-2 border-[#002FA7] hover:bg-blue-50 text-[#002FA7] font-bold text-xs rounded cursor-pointer transition shadow-2xs flex items-center justify-center space-x-2"
+            className="w-full py-2.5 px-4 bg-white border border-slate-300 hover:bg-slate-50 text-slate-900 font-semibold text-xs rounded cursor-pointer transition shadow-2xs flex items-center justify-center space-x-2"
           >
             <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-            <span>Sign in with Google (Enable Cloud Mobile Sync)</span>
+            <span>Sign in with Google · Cloud Sync</span>
           </button>
 
           <div className="relative flex items-center py-1">
             <div className="flex-grow border-t border-gray-200" />
-            <span className="shrink mx-3 text-[10px] font-mono uppercase text-gray-400">or password</span>
+            <span className="shrink mx-3 text-[10px] font-mono uppercase text-gray-400">
+              or master password
+            </span>
             <div className="flex-grow border-t border-gray-200" />
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-4">
-            {/* Account Info Field */}
-            <div>
-              <label className="block text-xs font-semibold text-gray-700 mb-1">
-                Admin Account
-              </label>
-              <div className="px-3.5 py-2.5 bg-gray-50 border border-gray-200 rounded text-xs text-gray-800 flex items-center justify-between">
-                <div>
-                  <span className="font-bold text-gray-900 block">Prof. Taterao Kendre (KT Sir)</span>
-                  <span className="text-[11px] text-gray-500 font-mono">admin@gyansaimaths.com</span>
-                </div>
-                <span className="px-2 py-0.5 bg-blue-100 text-[#002FA7] font-bold text-[10px] rounded uppercase tracking-wider">
-                  SUPER ADMIN
-                </span>
-              </div>
-            </div>
+          <form onSubmit={handleSubmit} className="space-y-3.5">
 
             {/* Password Field */}
             <div>
               <label className="block text-xs font-semibold text-gray-700 mb-1">
-                Admin Master Password <span className="text-red-500">*</span>
+                Admin Password <span className="text-red-500">*</span>
               </label>
 
               <div className="relative">
@@ -147,7 +142,7 @@ export const AdminLoginModal: React.FC = () => {
                   className={`w-full pl-9 pr-10 py-2.5 bg-white border rounded text-xs text-gray-900 focus:outline-none focus:ring-1 ${
                     errorMsg
                       ? 'border-red-400 focus:border-red-500 focus:ring-red-500 bg-red-50/20'
-                      : 'border-gray-300 focus:border-[#002FA7] focus:ring-[#002FA7]'
+                      : 'border-gray-300 focus:border-slate-900 focus:ring-slate-900'
                   }`}
                 />
                 <button
@@ -172,7 +167,7 @@ export const AdminLoginModal: React.FC = () => {
             )}
 
             {/* Action Buttons */}
-            <div className="pt-2 space-y-2">
+            <div className="pt-1 space-y-2">
               <button
                 type="submit"
                 disabled={isLoading}
@@ -199,9 +194,9 @@ export const AdminLoginModal: React.FC = () => {
           </form>
 
           {/* Helper note */}
-          <div className="mt-4 pt-3 border-t border-gray-100 flex items-center justify-between text-[11px] text-gray-500">
-            <span>Faculty help desk: +91 94227 18290</span>
-            <span className="font-mono text-gray-400">Gyansai IIT Portal</span>
+          <div className="pt-3 border-t border-gray-100 flex items-center justify-between text-[11px] text-gray-500">
+            <span>Help desk: {settings?.phone || '+91 9970603939'}</span>
+            <span className="font-mono text-gray-400">Gyansai Portal</span>
           </div>
         </div>
       </div>

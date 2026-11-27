@@ -19,7 +19,14 @@ import {
   Plus
 } from 'lucide-react';
 import { ExamSection } from '../../types';
-import { getQuestionImageSrc, getMeaningfulQuestionText, resolveQuestionType } from '../../utils/imageCompress';
+import {
+  getQuestionImageSrc,
+  getMeaningfulQuestionText,
+  resolveQuestionType,
+  isLocalBackendApiAvailable,
+  matchesQuestionCategoryFilter,
+  normalizeExamTag
+} from '../../utils/imageCompress';
 
 export const CreateExamView: React.FC = () => {
   const {
@@ -36,6 +43,7 @@ export const CreateExamView: React.FC = () => {
   const [code, setCode] = useState(`GYAN-IIT-${Math.floor(1000 + Math.random() * 9000)}`);
   const [folderId, setFolderId] = useState(folders[0]?.id || 'folder-1');
   const [targetClass, setTargetClass] = useState<'11th' | '12th' | 'Repeater / Dropper'>('11th');
+  const [examCategory, setExamCategory] = useState<'JEE Mains' | 'JEE Advanced' | 'MHT-CET' | 'NEET'>('JEE Mains');
   const [durationMinutes, setDurationMinutes] = useState(180);
   const [positiveMarks, setPositiveMarks] = useState(4);
   const [negativeMarks, setNegativeMarks] = useState(-1);
@@ -70,6 +78,17 @@ export const CreateExamView: React.FC = () => {
     );
   };
 
+  const handleExamCategoryChange = (tag: 'JEE Mains' | 'JEE Advanced' | 'MHT-CET' | 'NEET') => {
+    setExamCategory(tag);
+    if (tag === 'MHT-CET') {
+      setPositiveMarks(2);
+      setNegativeMarks(0);
+    } else {
+      setPositiveMarks(4);
+      setNegativeMarks(-1);
+    }
+  };
+
   const filteredQuestions = useMemo(() => {
     return questions.filter(q => {
       const matchSub = subjectFilter === 'All' || q.subject === subjectFilter;
@@ -78,16 +97,7 @@ export const CreateExamView: React.FC = () => {
         q.questionText.toLowerCase().includes(term) ||
         q.code.toLowerCase().includes(term) ||
         q.topic.toLowerCase().includes(term);
-
-      let matchClass = true;
-      if (classFilter === '11th') {
-        matchClass = Boolean(q.targetClass === '11th' || q.tag?.includes('11th'));
-      } else if (classFilter === '12th') {
-        matchClass = Boolean(q.targetClass === '12th' || q.tag?.includes('12th'));
-      } else if (classFilter === 'CET') {
-        matchClass = Boolean(q.tag === 'CET' || q.tag?.includes('CET'));
-      }
-
+      const matchClass = matchesQuestionCategoryFilter(q, classFilter);
       return matchSub && matchTerm && matchClass;
     });
   }, [questions, subjectFilter, questionSearch, classFilter]);
@@ -105,7 +115,7 @@ export const CreateExamView: React.FC = () => {
   const handleAutoSelectClass = (cls: string) => {
     const is12th = cls.includes('12');
     const math = questions.filter(q => (q.subject || '').toLowerCase() === 'mathematics');
-    let matches = math.filter(q => is12th ? q.tag?.includes('12th') : q.tag?.includes('11th'));
+    let matches = math.filter(q => matchesQuestionCategoryFilter(q, is12th ? '12th' : '11th'));
     if (matches.length === 0) matches = math;
     const picked = matches.slice(0, 8).map(q => q.id);
     setSelectedQuestionIds(prev => Array.from(new Set([...prev, ...picked])));
@@ -175,10 +185,11 @@ export const CreateExamView: React.FC = () => {
       positiveMarks: Number(positiveMarks),
       negativeMarks: Number(negativeMarks),
       targetClass,
+      examCategory: normalizeExamTag(examCategory),
       sections,
       questions: selectedQuestionObjects,
-      startTime: new Date().toISOString().slice(0, 16),
-      endTime: new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString().slice(0, 16),
+      startTime: new Date().toISOString().split('T')[0],
+      endTime: new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString().split('T')[0],
       status: 'Live',
       isPublic,
       publicAccessUrl: shareUrl,
@@ -191,17 +202,19 @@ export const CreateExamView: React.FC = () => {
       passPercentage: Number(passPercentage)
     });
 
-    // Sync exam and questions to server endpoint for instant mobile QR and link resolution
-    try {
-      fetch('/api/sync-exam', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...createdExam,
-          questions: selectedQuestionObjects
-        })
-      }).catch(() => {});
-    } catch {}
+    // Sync exam to local Express server only when running on local dev/AI Studio backend
+    if (isLocalBackendApiAvailable()) {
+      try {
+        fetch('/api/sync-exam', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...createdExam,
+            questions: selectedQuestionObjects
+          })
+        }).catch(() => {});
+      } catch {}
+    }
 
     // Immediately present the unique exam link and share controls
     setActiveExamIdForShare(createdExam.id);
@@ -344,6 +357,33 @@ export const CreateExamView: React.FC = () => {
             </div>
           </div>
 
+          <div className="pt-1">
+            <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">
+              Exam Tag / Entrance Category (Auto-sets Marking Scheme)
+            </label>
+            <div className="flex flex-wrap gap-2">
+              {([
+                { tag: 'JEE Mains' as const, label: 'JEE Mains (+4 / -1)' },
+                { tag: 'JEE Advanced' as const, label: 'JEE Advanced (+4 / -1)' },
+                { tag: 'MHT-CET' as const, label: 'MHT-CET (+2 / 0)' },
+                { tag: 'NEET' as const, label: 'NEET (+4 / -1)' }
+              ]).map(opt => (
+                <button
+                  key={opt.tag}
+                  type="button"
+                  onClick={() => handleExamCategoryChange(opt.tag)}
+                  className={`px-3 py-1.5 rounded text-xs font-bold cursor-pointer transition ${
+                    examCategory === opt.tag
+                      ? 'bg-[#002FA7] text-white shadow-2xs'
+                      : 'bg-slate-50 border border-slate-300 text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
             <div>
               <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">
@@ -360,7 +400,7 @@ export const CreateExamView: React.FC = () => {
 
             <div>
               <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">
-                Negative Marking (Penalty -)
+                Negative Marking (0 for no negative, or -1)
               </label>
               <input
                 type="number"
@@ -476,7 +516,7 @@ export const CreateExamView: React.FC = () => {
                     : 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100'
                 }`}
               >
-                Class 11th Math ({questions.filter(q => q.targetClass === '11th' || q.tag?.includes('11th')).length})
+                Class 11th Math ({questions.filter(q => matchesQuestionCategoryFilter(q, '11th')).length})
               </button>
               <button
                 type="button"
@@ -487,7 +527,7 @@ export const CreateExamView: React.FC = () => {
                     : 'bg-purple-50 text-purple-800 border border-purple-200 hover:bg-purple-100'
                 }`}
               >
-                Class 12th Math ({questions.filter(q => q.targetClass === '12th' || q.tag?.includes('12th')).length})
+                Class 12th Math ({questions.filter(q => matchesQuestionCategoryFilter(q, '12th')).length})
               </button>
               <button
                 type="button"
@@ -498,7 +538,7 @@ export const CreateExamView: React.FC = () => {
                     : 'bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100'
                 }`}
               >
-                MHT-CET Math ({questions.filter(q => q.tag === 'CET').length})
+                MHT-CET Math ({questions.filter(q => matchesQuestionCategoryFilter(q, 'CET')).length})
               </button>
             </div>
           </div>

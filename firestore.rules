@@ -31,6 +31,12 @@ service cloud.firestore {
         );
     }
 
+    function isBoundedMapList(listVal, maxLen) {
+      return listVal is list &&
+        listVal.size() <= maxLen &&
+        (listVal.size() == 0 || listVal[0] is map);
+    }
+
     // Validation Helpers (No existing() or diff() inside helpers)
     function isValidAdminUser(data) {
       return data.keys().hasAll(['email', 'role', 'createdAt']) &&
@@ -131,11 +137,7 @@ service cloud.firestore {
         (!('marks' in data) || (data.marks is int && data.marks >= 0 && data.marks <= 100)) &&
         (!('negativeMarks' in data) || (data.negativeMarks is int && data.negativeMarks >= -100 && data.negativeMarks <= 0)) &&
         (!('explanation' in data) || (data.explanation is string && data.explanation.size() <= 3000)) &&
-        (!('options' in data) || (
-          data.options is list &&
-          data.options.size() <= 6 &&
-          (data.options.size() == 0 || data.options[0] is map)
-        ));
+        (!('options' in data) || isBoundedMapList(data.options, 6));
     }
 
     function isValidPublicRegistration(data) {
@@ -250,9 +252,7 @@ service cloud.firestore {
         data.id == catalogId &&
         data.id in ['courses', 'test_series', 'batches', 'study_materials', 'notifications', 'teachers_public'] &&
         data.isPublic is bool &&
-        data.items is list &&
-        data.items.size() <= 100 &&
-        (data.items.size() == 0 || data.items[0] is map) &&
+        isBoundedMapList(data.items, 100) &&
         data.createdByUid is string && data.createdByUid == request.auth.uid && data.createdByUid.size() <= 128 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -267,11 +267,7 @@ service cloud.firestore {
         data.createdByUid is string && data.createdByUid == request.auth.uid && data.createdByUid.size() <= 128 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp &&
-        (!('items' in data) || (
-          data.items is list &&
-          data.items.size() <= 200 &&
-          (data.items.size() == 0 || data.items[0] is map)
-        )) &&
+        (!('items' in data) || isBoundedMapList(data.items, 200)) &&
         (!('securityConfig' in data) || data.securityConfig is map);
     }
 

@@ -61,7 +61,7 @@ export const Sidebar: React.FC = () => {
     { id: 'Payments', label: 'Payments', icon: CreditCard },
     { id: 'Courses', label: 'Courses', icon: BookMarked },
     { id: 'Test Series', label: 'Test Series', icon: Award },
-    { id: 'Settings', label: 'Settings', icon: Settings },
+    { id: 'Settings', label: 'Settings', icon: Settings }
   ];
 
   // Student Items
@@ -71,7 +71,7 @@ export const Sidebar: React.FC = () => {
     { id: 'Courses', label: 'Courses', icon: BookMarked },
     { id: 'Test Series', label: 'Test Series', icon: Award },
     { id: 'My Purchases', label: 'My Purchases', icon: CreditCard },
-    { id: 'Profile', label: 'Profile', icon: User },
+    { id: 'Profile', label: 'Profile', icon: User }
   ];
 
   const currentItems = portalMode === 'admin' ? adminItems : studentItems;
@@ -121,7 +121,7 @@ export const Sidebar: React.FC = () => {
               <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-white' : 'text-gray-500'}`} />
               <span className="truncate">{item.label}</span>
             </div>
-            {active && <ChevronRight className="w-3.5 h-3.5 text-white/80 shrink-0" />}
+            {active && <ChevronRight className="w-3.5 h-3.5 text-blue-200 shrink-0" />}
           </button>
         );
       })}
@@ -188,9 +188,7 @@ export const Sidebar: React.FC = () => {
               setMobileDrawerOpen(false);
               requestAdminAccess();
             }}
-            className={`px-2 py-0.5 rounded cursor-pointer font-medium ${
-              portalMode === 'admin' ? 'bg-blue-100 text-[#002FA7] font-bold' : 'hover:text-gray-700'
-            }`}
+            className={`px-2 py-0.5 rounded cursor-pointer font-medium ${portalMode === 'admin' ? 'bg-blue-50 text-[#002FA7] font-bold' : 'hover:text-gray-700'}`}
           >
             Admin
           </button>
@@ -200,9 +198,7 @@ export const Sidebar: React.FC = () => {
               setMobileDrawerOpen(false);
               setPortalMode('student');
             }}
-            className={`px-2 py-0.5 rounded cursor-pointer font-medium ${
-              portalMode === 'student' ? 'bg-blue-100 text-[#002FA7] font-bold' : 'hover:text-gray-700'
-            }`}
+            className={`px-2 py-0.5 rounded cursor-pointer font-medium ${portalMode === 'student' ? 'bg-blue-50 text-[#002FA7] font-bold' : 'hover:text-gray-700'}`}
           >
             Student
           </button>
@@ -213,7 +209,7 @@ export const Sidebar: React.FC = () => {
 
   return (
     <>
-      {/* 1. MOBILE TOP NAVIGATION BAR (Visible on screens < md) */}
+      {/* 1. MOBILE TOP NAVIGATION BAR */}
       <div className="md:hidden sticky top-0 z-30 bg-white border-b border-gray-200 px-3.5 py-2.5 flex items-center justify-between shadow-2xs">
         <div className="flex items-center space-x-2.5 overflow-hidden">
           <button
@@ -236,9 +232,9 @@ export const Sidebar: React.FC = () => {
             />
             <div className="truncate">
               <span className="text-xs font-extrabold text-gray-950 block truncate leading-tight">
-                {settings?.instituteName?.split(' ')[0] || 'Gyansai'}
+                {settings?.instituteName || 'Gyansai'}
               </span>
-              <span className="text-[9px] font-mono font-bold text-blue-700 uppercase tracking-wider block leading-tight">
+              <span className="text-[9px] font-mono text-[#002FA7] font-bold uppercase tracking-wider block leading-tight">
                 {portalMode === 'admin' ? `Admin · ${currentActiveTab}` : `Student · ${currentActiveTab}`}
               </span>
             </div>
@@ -249,25 +245,22 @@ export const Sidebar: React.FC = () => {
           <button
             type="button"
             onClick={portalMode === 'admin' ? () => setPortalMode('student') : requestAdminAccess}
-            className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-[#002FA7] font-semibold text-[11px] rounded border border-blue-200 transition cursor-pointer"
+            className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-[#002FA7] font-semibold text-[11px] rounded border border-blue-200 transition cursor-pointer whitespace-nowrap"
           >
             {portalMode === 'admin' ? 'Student' : 'Admin'}
           </button>
         </div>
       </div>
 
-      {/* 2. MOBILE SLIDE-OUT DRAWER OVERLAY (Visible on screens < md when open) */}
+      {/* 2. MOBILE SLIDE-OUT DRAWER OVERLAY */}
       {mobileDrawerOpen && (
         <div className="fixed inset-0 z-50 md:hidden flex">
-          {/* Backdrop */}
           <div
             className="fixed inset-0 bg-black/60 backdrop-blur-2xs transition-opacity animate-in fade-in"
             onClick={() => setMobileDrawerOpen(false)}
           />
 
-          {/* Drawer Body */}
           <aside className="relative w-72 max-w-[85vw] bg-white h-full shadow-2xl flex flex-col z-10 animate-in slide-in-from-left duration-200">
-            {/* Drawer Header */}
             <div className="p-4 border-b border-gray-200 flex items-center justify-between bg-slate-50">
               <div
                 onClick={() => {
@@ -285,7 +278,7 @@ export const Sidebar: React.FC = () => {
                   <div className="text-sm font-extrabold text-gray-950 leading-tight">
                     {settings?.instituteName || 'Gyansai Maths'}
                   </div>
-                  <div className="text-[10px] font-mono tracking-wider text-blue-700 font-bold uppercase">
+                  <div className="text-[10px] font-mono tracking-wider text-[#002FA7] font-bold uppercase">
                     {portalMode === 'admin' ? 'ADMIN CONSOLE' : 'STUDENT PORTAL'}
                   </div>
                 </div>
@@ -300,18 +293,14 @@ export const Sidebar: React.FC = () => {
               </button>
             </div>
 
-            {/* Nav list */}
             {renderNavList()}
-
-            {/* Footer user profile & sign out */}
             {renderFooter()}
           </aside>
         </div>
       )}
 
-      {/* 3. DESKTOP PERMANENT SIDEBAR (Visible on screens >= md) */}
+      {/* 3. DESKTOP PERMANENT SIDEBAR */}
       <aside className="hidden md:flex w-56 bg-white border-r border-gray-200 flex-col shrink-0 h-screen select-none sticky top-0">
-        {/* Top Header Logo */}
         <div
           onClick={() => setPortalMode('landing')}
           className="p-4 flex items-center space-x-2.5 border-b border-gray-100 cursor-pointer hover:bg-gray-50/50 transition"
@@ -323,18 +312,15 @@ export const Sidebar: React.FC = () => {
           />
           <div className="overflow-hidden">
             <div className="text-sm font-bold text-gray-950 leading-tight truncate">
-              {settings?.instituteName?.split(' ')[0] || 'Gyansai'}
+              {settings?.instituteName || 'Gyansai'}
             </div>
-            <div className="text-[10px] font-mono tracking-wider text-gray-400 uppercase leading-none mt-0.5">
+            <div className="text-[10px] font-mono tracking-wider text-gray-500 uppercase leading-none mt-1">
               {portalMode === 'admin' ? 'ADMIN CONSOLE' : 'STUDENT PORTAL'}
             </div>
           </div>
         </div>
 
-        {/* Nav list */}
         {renderNavList()}
-
-        {/* Footer */}
         {renderFooter()}
       </aside>
     </>
