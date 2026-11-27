@@ -51,6 +51,19 @@ import {
   normalizeQuestionImageUrl,
   resolveQuestionType
 } from './imageCompress';
+import {
+  isSupabaseCloudEnabled,
+  supabaseSyncFolder,
+  supabaseDeleteFolder,
+  supabaseSyncExamAndQuestions,
+  supabaseDeleteExam,
+  supabaseFetchExam,
+  supabaseFetchPublicExams,
+  supabaseSubmitRegistration,
+  supabaseSubmitAttempt,
+  supabaseDeleteAttempt,
+  supabaseFetchAdminState
+} from './supabaseApi';
 
 const SAFE_FIRESTORE_IMAGE_CHARS = 760000;
 
@@ -255,6 +268,10 @@ async function fitDataUrlForFirestore(dataUrl: string, maxChars = SAFE_FIRESTORE
 
 export async function syncFolderToFirestore(folder: ExamFolder): Promise<void> {
   if (!isVerifiedAdminSignedIn() || !auth.currentUser) return;
+  if (await isSupabaseCloudEnabled()) {
+    await supabaseSyncFolder(folder);
+    return;
+  }
   const folderId = sanitizeFirestoreId(folder.id, 'folder');
   const path = `folders/${folderId}`;
   try {
@@ -287,6 +304,10 @@ export async function syncFolderToFirestore(folder: ExamFolder): Promise<void> {
 
 export async function deleteFolderFromFirestore(folderId: string): Promise<void> {
   if (!isVerifiedAdminSignedIn()) return;
+  if (await isSupabaseCloudEnabled()) {
+    await supabaseDeleteFolder(folderId);
+    return;
+  }
   const safeId = sanitizeFirestoreId(folderId, 'folder');
   const path = `folders/${safeId}`;
   try {
@@ -378,6 +399,19 @@ async function executeExamAndQuestionsSync(
   const normalizedNeg = Number.isFinite(negMarksRaw)
     ? safeInt(negMarksRaw > 0 ? -Math.abs(negMarksRaw) : negMarksRaw, -1, -100, 0)
     : -1;
+
+  // Prefer Free Supabase PostgreSQL + Storage backend when configured on server (no Firestore daily quota!)
+  if (await isSupabaseCloudEnabled()) {
+    return supabaseSyncExamAndQuestions(
+      exam,
+      resolvedQuestions,
+      examId,
+      questionIds,
+      isPublic,
+      examPosMarks,
+      normalizedNeg
+    );
+  }
 
   try {
     const examRef = doc(db, 'exams', examId);
@@ -589,6 +623,10 @@ async function executeExamAndQuestionsSync(
 
 export async function deleteExamFromFirestore(examId: string): Promise<void> {
   if (!isVerifiedAdminSignedIn()) return;
+  if (await isSupabaseCloudEnabled()) {
+    await supabaseDeleteExam(examId);
+    return;
+  }
   const safeId = sanitizeFirestoreId(examId, 'exam');
   const path = `exams/${safeId}`;
   try {
@@ -702,6 +740,9 @@ function docToQuestion(data: Record<string, any>): Question {
 
 export async function fetchAllPublicExamsFromFirestore(): Promise<Exam[]> {
   try {
+    if (await isSupabaseCloudEnabled()) {
+      return await supabaseFetchPublicExams();
+    }
     const examsQuery = isVerifiedAdminSignedIn()
       ? collection(db, 'exams')
       : query(collection(db, 'exams'), where('isPublic', '==', true));
@@ -736,6 +777,9 @@ export async function fetchExamWithQuestionsFromFirestore(examCodeOrId: string):
   if (!cleanParam) return null;
 
   try {
+    if (await isSupabaseCloudEnabled()) {
+      return await supabaseFetchExam(cleanParam);
+    }
     let examData: Record<string, any> | null = null;
     let matchedDocId = '';
     const safeId = sanitizeFirestoreId(cleanParam, 'exam');
@@ -859,6 +903,10 @@ export async function submitPublicRegistrationToFirestore(student: {
   examTitle?: string;
 }): Promise<void> {
   if (!student.examId) return;
+  if (await isSupabaseCloudEnabled()) {
+    await supabaseSubmitRegistration(student);
+    return;
+  }
   const regId = sanitizeFirestoreId(`reg-${student.phone || Date.now()}-${student.examId}`, 'reg');
   const examId = sanitizeFirestoreId(student.examId, 'exam');
   const path = `public_registrations/${regId}`;
@@ -887,6 +935,10 @@ export async function submitPublicRegistrationToFirestore(student: {
 
 export async function submitAttemptToFirestore(attempt: ExamAttempt): Promise<void> {
   if (!attempt.examId) return;
+  if (await isSupabaseCloudEnabled()) {
+    await supabaseSubmitAttempt(attempt);
+    return;
+  }
   const attemptId = sanitizeFirestoreId(attempt.id, 'att');
   const examId = sanitizeFirestoreId(attempt.examId, 'exam');
   const path = `exam_attempts/${attemptId}`;
@@ -969,6 +1021,7 @@ async function fitOptionalImageField(raw: string | undefined, maxChars = 420000)
 
 export async function syncPortalSettingsToFirestore(settings: InstituteSettings): Promise<void> {
   if (!isVerifiedAdminSignedIn()) return;
+  if (await isSupabaseCloudEnabled()) return;
   const uid = auth.currentUser!.uid;
   const path = 'portal_settings/main';
 
@@ -1071,6 +1124,7 @@ export async function syncPortalCatalogToFirestore(
   rawItems: any[]
 ): Promise<void> {
   if (!isVerifiedAdminSignedIn()) return;
+  if (await isSupabaseCloudEnabled()) return;
   const uid = auth.currentUser!.uid;
   const path = `portal_catalog/${catalogId}`;
 
@@ -1144,6 +1198,7 @@ export async function syncAdminWorkspaceToFirestore(
   payload: { items?: any[]; securityConfig?: Record<string, any> }
 ): Promise<void> {
   if (!isVerifiedAdminSignedIn()) return;
+  if (await isSupabaseCloudEnabled()) return;
   const uid = auth.currentUser!.uid;
   const path = `admin_workspace/${docId}`;
 
@@ -1205,6 +1260,10 @@ export async function syncAdminWorkspaceToFirestore(
 
 export async function deleteAttemptFromFirestore(attemptId: string): Promise<void> {
   if (!isVerifiedAdminSignedIn()) return;
+  if (await isSupabaseCloudEnabled()) {
+    await supabaseDeleteAttempt(attemptId);
+    return;
+  }
   const safeId = sanitizeFirestoreId(attemptId, 'att');
   const path = `exam_attempts/${safeId}`;
   try {
@@ -1324,6 +1383,10 @@ export async function fetchAdminCloudState(): Promise<{
   workspace: Partial<Record<AdminWorkspaceId, { items?: any[]; securityConfig?: Record<string, any> }>>;
 } | null> {
   if (!isVerifiedAdminSignedIn()) return null;
+
+  if (await isSupabaseCloudEnabled()) {
+    return await supabaseFetchAdminState();
+  }
 
   try {
     const [
