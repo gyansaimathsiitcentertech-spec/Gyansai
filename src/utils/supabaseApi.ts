@@ -174,7 +174,7 @@ export async function supabaseSyncExamAndQuestions(
     };
   });
 
-  const BATCH_SIZE = 5;
+  const BATCH_SIZE = 3;
   const batches: any[][] = [];
   for (let i = 0; i < preparedQuestions.length; i += BATCH_SIZE) {
     batches.push(preparedQuestions.slice(i, i + BATCH_SIZE));
@@ -184,9 +184,9 @@ export async function supabaseSyncExamAndQuestions(
   let failedCount = 0;
   let firstError: string | undefined;
 
-  // Run 2 batches concurrently for fast ~2-second 50-question syncs
-  for (let b = 0; b < batches.length; b += 2) {
-    const pair = batches.slice(b, b + 2);
+  // Run 3 batches concurrently (keeps each payload well under Vercel's 4.5MB limit while syncing 50 Qs in ~3s)
+  for (let b = 0; b < batches.length; b += 3) {
+    const pair = batches.slice(b, b + 3);
     const results = await Promise.allSettled(
       pair.map(async batch => {
         const res = await fetch('/api/cloud-sync', {

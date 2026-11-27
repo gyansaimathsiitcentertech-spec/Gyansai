@@ -15,7 +15,11 @@ let cachedJwks: { keys: Record<string, any>[]; fetchedAt: number } | null = null
 
 function getEnv(key: string): string {
   const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
-  return (proc?.env?.[key] || '').trim();
+  const raw = (proc?.env?.[key] || '').trim();
+  if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
+    return raw.slice(1, -1).trim();
+  }
+  return raw;
 }
 
 function getRequestHost(req: any): string {
@@ -294,17 +298,35 @@ async function verifyAdminRequest(req: any): Promise<{ ok: true; uid: string; em
   }
 }
 
+let cachedUseBearerForSecret: boolean | null = null;
+
 function isJwtLike(token: string): boolean {
   return token.split('.').length === 3 && token.startsWith('eyJ');
 }
 
-function buildSupabaseHeaders(serviceKey: string, extra: Record<string, string> = {}): Record<string, string> {
+function getKeyKind(key: string): 'secret' | 'legacy-jwt' | 'publishable-wrong-key' | 'other' {
+  if (key.startsWith('sb_secret_')) return 'secret';
+  if (key.startsWith('sb_publishable_')) return 'publishable-wrong-key';
+  if (isJwtLike(key)) return 'legacy-jwt';
+  return 'other';
+}
+
+function buildSupabaseHeaders(
+  serviceKey: string,
+  extra: Record<string, string> = {},
+  includeBearerOverride?: boolean
+): Record<string, string> {
+  const useBearer =
+    includeBearerOverride !== undefined
+      ? includeBearerOverride
+      : isJwtLike(serviceKey) || cachedUseBearerForSecret === true;
+
   const headers: Record<string, string> = {
     apikey: serviceKey,
+    'User-Agent': 'GyansaiPortalServer/1.0',
     ...extra
   };
-  // Legacy JWT service_role keys require Authorization: Bearer; new sb_secret_* keys MUST only use apikey header
-  if (isJwtLike(serviceKey)) {
+  if (useBearer) {
     headers.Authorization = `Bearer ${serviceKey}`;
   }
   return headers;
@@ -321,11 +343,32 @@ async function sbRest(
   if (options.prefer) {
     extra.Prefer = options.prefer;
   }
-  return fetch(`${cfg.url}/rest/v1/${pathWithQuery}`, {
-    method: options.method || 'GET',
-    headers: buildSupabaseHeaders(cfg.serviceKey, extra),
-    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {})
+  const url = `${cfg.url}/rest/v1/${pathWithQuery}`;
+  const method = options.method || 'GET';
+  const bodyStr = options.body !== undefined ? JSON.stringify(options.body) : undefined;
+
+  const firstUseBearer = isJwtLike(cfg.serviceKey) || cachedUseBearerForSecret === true;
+  let res = await fetch(url, {
+    method,
+    headers: buildSupabaseHeaders(cfg.serviceKey, extra, firstUseBearer),
+    ...(bodyStr !== undefined ? { body: bodyStr } : {})
   });
+
+  // If gateway returns 401/403, retry once toggling Authorization: Bearer header for sb_secret_* compatibility
+  if ((res.status === 401 || res.status === 403) && !isJwtLike(cfg.serviceKey)) {
+    const flipped = !firstUseBearer;
+    const retryRes = await fetch(url, {
+      method,
+      headers: buildSupabaseHeaders(cfg.serviceKey, extra, flipped),
+      ...(bodyStr !== undefined ? { body: bodyStr } : {})
+    });
+    if (retryRes.ok) {
+      cachedUseBearerForSecret = flipped;
+    }
+    res = retryRes;
+  }
+
+  return res;
 }
 
 function base64ToUint8Array(base64: string): Uint8Array<ArrayBuffer> {
@@ -379,18 +422,28 @@ async function uploadImageDataUrlToStorage(
   }
 
   const objectPath = `exams/${sanitizeId(examId, 'exam')}/${sanitizeId(questionId, 'q')}.${ext}`;
+  const uploadUrl = `${cfg.url}/storage/v1/object/${STORAGE_BUCKET}/${objectPath}`;
+  const uploadExtra = {
+    'Content-Type': mimeType,
+    'x-upsert': 'true'
+  };
   try {
-    const uploadRes = await fetch(
-      `${cfg.url}/storage/v1/object/${STORAGE_BUCKET}/${objectPath}`,
-      {
+    const firstUseBearer = isJwtLike(cfg.serviceKey) || cachedUseBearerForSecret === true;
+    let uploadRes = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: buildSupabaseHeaders(cfg.serviceKey, uploadExtra, firstUseBearer),
+      body: bytes
+    });
+    if ((uploadRes.status === 401 || uploadRes.status === 403) && !isJwtLike(cfg.serviceKey)) {
+      const retryRes = await fetch(uploadUrl, {
         method: 'POST',
-        headers: buildSupabaseHeaders(cfg.serviceKey, {
-          'Content-Type': mimeType,
-          'x-upsert': 'true'
-        }),
+        headers: buildSupabaseHeaders(cfg.serviceKey, uploadExtra, !firstUseBearer),
         body: bytes
+      });
+      if (retryRes.ok) {
+        uploadRes = retryRes;
       }
-    );
+    }
     if (uploadRes.ok) {
       return `${cfg.url}/storage/v1/object/public/${STORAGE_BUCKET}/${objectPath}`;
     }
@@ -498,13 +551,47 @@ export default async function handler(req: any, res: any) {
   const rawAction = req.method === 'GET' ? req.query?.action : (req.query?.action || '');
   const queryAction = (Array.isArray(rawAction) ? rawAction[0] : String(rawAction || '')).trim().toLowerCase();
 
-  // Health check works even when Supabase is not configured yet
+  // Health check works even when Supabase is not configured yet and verifies DB reachability
   if (req.method === 'GET' && queryAction === 'health') {
-    return res.status(200).json({
-      success: true,
-      configured: Boolean(cfg),
-      provider: cfg ? 'supabase' : 'none'
-    });
+    if (!cfg) {
+      return res.status(200).json({
+        success: true,
+        configured: false,
+        provider: 'none'
+      });
+    }
+    const keyKind = getKeyKind(cfg.serviceKey);
+    try {
+      const ping = await sbRest(cfg, 'portal_exams?select=id&limit=1');
+      let dbError: string | undefined;
+      if (!ping.ok) {
+        const raw = await ping.text().catch(() => '');
+        try {
+          const parsed = JSON.parse(raw);
+          dbError = String(parsed?.message || parsed?.error || parsed?.hint || raw).slice(0, 180);
+        } catch {
+          dbError = raw.slice(0, 180);
+        }
+      }
+      return res.status(200).json({
+        success: true,
+        configured: true,
+        provider: 'supabase',
+        keyKind,
+        dbReachable: ping.ok,
+        dbStatus: ping.status,
+        ...(dbError ? { dbError } : {})
+      });
+    } catch {
+      return res.status(200).json({
+        success: true,
+        configured: true,
+        provider: 'supabase',
+        keyKind,
+        dbReachable: false,
+        dbError: 'Network error reaching Supabase URL.'
+      });
+    }
   }
 
   if (!cfg) {
