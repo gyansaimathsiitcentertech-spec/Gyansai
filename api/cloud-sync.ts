@@ -573,6 +573,15 @@ export default async function handler(req: any, res: any) {
         provider: 'none'
       });
     }
+    const rawFast = req.query?.fast;
+    const isFastCheck = (Array.isArray(rawFast) ? rawFast[0] : String(rawFast || '')).trim() === '1';
+    if (isFastCheck) {
+      return res.status(200).json({
+        success: true,
+        configured: true,
+        provider: 'supabase'
+      });
+    }
     const keyKind = getKeyKind(cfg.serviceKey);
     try {
       const ping = await sbRest(cfg, 'portal_exams?select=id&limit=1');

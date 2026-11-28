@@ -220,7 +220,9 @@ export interface Course {
   duration: string;
   features: string[];
   enrolledCount: number;
-  category: 'JEE Advanced' | 'JEE Main' | 'MHT-CET' | 'Class 11/12';
+  category: 'JEE Advanced' | 'JEE Main' | 'MHT-CET' | 'NEET' | 'Class 11/12';
+  targetClass?: string;
+  examIds?: string[];
   status: 'Published' | 'Draft';
   thumbnailUrl?: string;
 }
@@ -235,7 +237,8 @@ export interface TestSeries {
   price: number;
   discountedPrice?: number;
   validity: string;
-  category: 'IIT-JEE' | 'MHT-CET' | 'Chapterwise';
+  category: 'IIT-JEE' | 'MHT-CET' | 'NEET' | 'Chapterwise';
+  targetClass?: string;
   features: string[];
   enrolledCount: number;
   examIds: string[];

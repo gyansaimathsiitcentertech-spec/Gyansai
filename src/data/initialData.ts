@@ -323,76 +323,58 @@ export const INITIAL_TEACHERS: Teacher[] = [
 
 export const INITIAL_EXAM_FOLDERS: ExamFolder[] = [
   {
-    id: 'folder-1',
-    name: 'JEE Advanced Full Mocks 2025',
-    description: 'Paper 1 & Paper 2 comprehensive mocks matching latest IIT pattern',
-    examCount: 6,
-    category: 'JEE Advanced',
-    createdAt: '2024-09-01'
-  },
-  {
-    id: 'folder-2',
-    name: 'JEE Main Chapterwise Tests',
-    description: 'Focused chapterwise test series with speed analysis',
-    examCount: 14,
-    category: 'JEE Main',
-    createdAt: '2024-09-10'
-  },
-  {
-    id: 'folder-3',
-    name: 'Weekly Mathematics DPP & Quizzes',
-    description: 'Calculus, Vectors, Probability weekly revision test papers',
-    examCount: 18,
-    category: 'Foundation',
-    createdAt: '2024-10-01'
-  },
-  {
-    id: 'folder-4',
-    name: 'MHT-CET Full Syllabus Tests',
-    description: '100 Question speed tests with Maharashtra Board alignment',
-    examCount: 8,
-    category: 'MHT-CET',
-    createdAt: '2024-10-15'
-  },
-  {
-    id: 'folder-jee-mains',
-    name: 'JEE MAINS',
-    description: 'JEE Mains official pattern tests',
-    examCount: 22,
-    category: 'JEE Main',
+    id: 'auto-11th-jee',
+    name: 'Class 11th / JEE',
+    description: 'Auto-assigned Class 11th JEE Mains & Advanced exams',
+    examCount: 0,
+    category: 'JEE Mains',
+    targetClass: '11th',
     createdAt: '2025-01-01'
   },
   {
-    id: 'folder-mhtcet',
-    name: 'MHTCET',
-    description: 'MHT-CET tests for engineering aspirants',
-    examCount: 15,
+    id: 'auto-11th-mht-cet',
+    name: 'Class 11th / MHT-CET',
+    description: 'Auto-assigned Class 11th MHT-CET exams',
+    examCount: 0,
     category: 'MHT-CET',
-    createdAt: '2025-01-02'
+    targetClass: '11th',
+    createdAt: '2025-01-01'
   },
   {
-    id: 'folder-addi',
-    name: 'addi',
-    description: 'addi topic tests',
-    examCount: 3,
-    category: 'JEE Main',
-    createdAt: '2025-01-03'
+    id: 'auto-11th-neet',
+    name: 'Class 11th / NEET',
+    description: 'Auto-assigned Class 11th NEET exams',
+    examCount: 0,
+    category: 'NEET',
+    targetClass: '11th',
+    createdAt: '2025-01-01'
   },
   {
-    id: 'folder-jee',
-    name: 'JEE',
-    description: 'JEE comprehensive mocks',
-    examCount: 12,
-    category: 'JEE Main',
-    createdAt: '2025-01-04'
+    id: 'auto-12th-jee',
+    name: 'Class 12th / JEE',
+    description: 'Auto-assigned Class 12th JEE Mains & Advanced exams',
+    examCount: 0,
+    category: 'JEE Mains',
+    targetClass: '12th',
+    createdAt: '2025-01-01'
   },
   {
-    id: 'folder-jee-3',
-    name: 'Jee',
-    description: 'Jee special batch assessments',
-    examCount: 5,
-    category: 'JEE Main',
-    createdAt: '2025-01-05'
+    id: 'auto-12th-mht-cet',
+    name: 'Class 12th / MHT-CET',
+    description: 'Auto-assigned Class 12th MHT-CET exams',
+    examCount: 0,
+    category: 'MHT-CET',
+    targetClass: '12th',
+    createdAt: '2025-01-01'
+  },
+  {
+    id: 'auto-12th-neet',
+    name: 'Class 12th / NEET',
+    description: 'Auto-assigned Class 12th NEET exams',
+    examCount: 0,
+    category: 'NEET',
+    targetClass: '12th',
+    createdAt: '2025-01-01'
   }
 ];
 

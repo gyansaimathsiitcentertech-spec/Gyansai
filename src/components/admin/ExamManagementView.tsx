@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { usePortal } from '../../context/PortalContext';
 import {
   Plus,
@@ -22,9 +22,16 @@ import {
   Eye,
   Upload,
   Image as ImageIcon,
-  RefreshCw
+  RefreshCw,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  FolderCheck,
+  ChevronRight,
+  ArrowLeft,
+  LayoutGrid
 } from 'lucide-react';
-import { Exam, ExamSection, Question } from '../../types';
+import { Exam, ExamFolder, ExamSection, Question } from '../../types';
 import { MathText } from '../../utils/mathRenderer';
 import {
   processQuestionImageUpload,
@@ -38,6 +45,18 @@ import {
   resolveQuestionType
 } from '../../utils/imageCompress';
 import { copyTextToClipboard, generateExamShareUrl, resolveExamQuestions } from '../../utils/examShare';
+import {
+  CLASS_FOLDERS,
+  STREAM_FOLDERS,
+  type ClassFolderKey,
+  type StreamFolderKey,
+  normalizeClassFolder,
+  normalizeStreamFolder,
+  resolveExamClassFolder,
+  resolveExamStreamFolder,
+  getAutoFolderMeta,
+  getRealCustomFolders
+} from '../../utils/examFolders';
 
 interface InlineBulkImageItem {
   id: string;
@@ -51,6 +70,7 @@ interface InlineBulkImageItem {
 export const ExamManagementView: React.FC = () => {
   const {
     exams,
+    folders,
     questions,
     firebaseAdminEmail,
     isCloudSyncing,
@@ -62,11 +82,49 @@ export const ExamManagementView: React.FC = () => {
     deleteExam,
     updateExam,
     addExam,
+    addFolder,
+    deleteFolder,
     addQuestion,
     addQuestionsBatch,
     startExamForStudent,
     showToast
   } = usePortal();
+
+  const [viewMode, setViewMode] = useState<'folders' | 'all'>('folders');
+  const [selectedClassFolder, setSelectedClassFolder] = useState<ClassFolderKey | null>(null);
+  const [selectedStreamFolder, setSelectedStreamFolder] = useState<StreamFolderKey | null>(null);
+  const [jeeSubFilter, setJeeSubFilter] = useState<'All' | 'JEE Mains' | 'JEE Advanced'>('All');
+  const [selectedCustomFolderId, setSelectedCustomFolderId] = useState<string | null>(null);
+
+  // Auto-open the exact folder when returning immediately after creating a new exam
+  useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem('gyansai_open_exam_folder');
+      if (!raw) return;
+      sessionStorage.removeItem('gyansai_open_exam_folder');
+      const parsed = JSON.parse(raw) as {
+        classFolder?: ClassFolderKey;
+        streamFolder?: StreamFolderKey;
+        customFolderId?: string;
+      };
+      if (parsed.classFolder) {
+        setViewMode('folders');
+        setSelectedClassFolder(parsed.classFolder);
+        setSelectedStreamFolder(parsed.streamFolder || null);
+        setSelectedCustomFolderId(parsed.customFolderId || null);
+        setJeeSubFilter('All');
+      }
+    } catch {
+      // ignore sessionStorage parse errors
+    }
+  }, []);
+
+  // Optional custom subfolder modal
+  const [showNewFolderModal, setShowNewFolderModal] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [newFolderClass, setNewFolderClass] = useState<ClassFolderKey>('11th');
+  const [newFolderStream, setNewFolderStream] = useState<StreamFolderKey>('JEE');
+  const [newFolderDesc, setNewFolderDesc] = useState('');
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'All' | 'Live' | 'Draft'>('All');
@@ -101,23 +159,155 @@ export const ExamManagementView: React.FC = () => {
   const [bulkKeysInput, setBulkKeysInput] = useState('');
   const [isDraggingBulk, setIsDraggingBulk] = useState(false);
 
-  // Filter exams based on search, status, and exam tag
-  const filteredExams = exams.filter(e => {
-    const matchesSearch = (e.title || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
-                          (e.code || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
-                          (e.examCategory || '').toLowerCase().includes(searchQuery.toLowerCase());
-    const isLive = e.status === 'Live' || e.status === 'Active' || e.status === 'Published';
-    const matchesStatus = statusFilter === 'All'
-      ? true
-      : statusFilter === 'Live'
-      ? isLive
-      : !isLive;
-    const normalizedTag = normalizeExamTag(e.examCategory);
-    const matchesTag = tagFilter === 'All' || normalizedTag === tagFilter;
-    return matchesSearch && matchesStatus && matchesTag;
-  });
+  const isExamLive = (e: Exam) => e.status === 'Live' || e.status === 'Active' || e.status === 'Published';
 
-  const liveCount = exams.filter(e => e.status === 'Live' || e.status === 'Active' || e.status === 'Published').length;
+  const customFolders = useMemo(() => getRealCustomFolders(folders), [folders]);
+
+  const activeCustomFolder: ExamFolder | null = useMemo(
+    () => (selectedCustomFolderId ? customFolders.find(f => f.id === selectedCustomFolderId) || null : null),
+    [customFolders, selectedCustomFolderId]
+  );
+
+  // Filter exams based on auto-assigned Class & Stream folder, search, status, and exam tag
+  const filteredExams = useMemo(() => {
+    const q = searchQuery.toLowerCase().trim();
+    return exams.filter(e => {
+      const matchesSearch =
+        !q ||
+        (e.title || '').toLowerCase().includes(q) ||
+        (e.code || '').toLowerCase().includes(q) ||
+        (e.examCategory || '').toLowerCase().includes(q) ||
+        (e.folderName || '').toLowerCase().includes(q) ||
+        (e.targetClass || '').toLowerCase().includes(q);
+      const isLive = isExamLive(e);
+      const matchesStatus = statusFilter === 'All' ? true : statusFilter === 'Live' ? isLive : !isLive;
+      const normalizedTag = normalizeExamTag(e.examCategory);
+      const matchesTag = tagFilter === 'All' || normalizedTag === tagFilter;
+
+      if (viewMode === 'folders') {
+        if (selectedCustomFolderId) {
+          const matchesCustom =
+            e.folderId === selectedCustomFolderId ||
+            (activeCustomFolder?.name &&
+              (e.folderName || '').toLowerCase() === activeCustomFolder.name.toLowerCase());
+          if (!matchesCustom) return false;
+        } else if (selectedClassFolder) {
+          if (resolveExamClassFolder(e) !== selectedClassFolder) return false;
+          if (selectedStreamFolder) {
+            if (resolveExamStreamFolder(e) !== selectedStreamFolder) return false;
+            if (selectedStreamFolder === 'JEE' && jeeSubFilter !== 'All' && normalizedTag !== jeeSubFilter) {
+              return false;
+            }
+          }
+        }
+      }
+
+      return matchesSearch && matchesStatus && matchesTag;
+    });
+  }, [
+    exams,
+    searchQuery,
+    statusFilter,
+    tagFilter,
+    viewMode,
+    selectedClassFolder,
+    selectedStreamFolder,
+    jeeSubFilter,
+    selectedCustomFolderId,
+    activeCustomFolder
+  ]);
+
+  const liveCount = exams.filter(isExamLive).length;
+
+  const getExamsInClass = (cls: ClassFolderKey) =>
+    exams.filter(e => resolveExamClassFolder(e) === cls);
+
+  const getExamsInClassAndStream = (cls: ClassFolderKey, stream: StreamFolderKey) =>
+    exams.filter(e => resolveExamClassFolder(e) === cls && resolveExamStreamFolder(e) === stream);
+
+  const getExamsInCustomFolder = (folder: ExamFolder) =>
+    exams.filter(
+      e =>
+        e.folderId === folder.id ||
+        (folder.name && (e.folderName || '').toLowerCase() === folder.name.toLowerCase())
+    );
+
+  const customFoldersForActiveClass = useMemo(() => {
+    if (!selectedClassFolder) return customFolders;
+    return customFolders.filter(f => {
+      const fCls = normalizeClassFolder(f.targetClass, f.name);
+      if (fCls !== selectedClassFolder) return false;
+      if (selectedStreamFolder) {
+        return normalizeStreamFolder(f.category, f.name) === selectedStreamFolder;
+      }
+      return true;
+    });
+  }, [customFolders, selectedClassFolder, selectedStreamFolder]);
+
+  const openCreateExamForActiveContext = () => {
+    try {
+      const streamDef = selectedStreamFolder
+        ? STREAM_FOLDERS.find(s => s.key === selectedStreamFolder)
+        : null;
+      const prefill = {
+        targetClass:
+          selectedClassFolder ||
+          (activeCustomFolder?.targetClass ? normalizeClassFolder(activeCustomFolder.targetClass) : ''),
+        examCategory:
+          streamDef?.defaultTag ||
+          (activeCustomFolder?.category ? normalizeExamTag(activeCustomFolder.category) : ''),
+        folderId: activeCustomFolder?.id || '',
+        folderName: activeCustomFolder?.name || ''
+      };
+      if (prefill.targetClass || prefill.examCategory || prefill.folderId) {
+        sessionStorage.setItem('gyansai_prefill_exam_folder', JSON.stringify(prefill));
+      } else {
+        sessionStorage.removeItem('gyansai_prefill_exam_folder');
+      }
+    } catch {
+      // ignore sessionStorage failures
+    }
+    setActiveAdminTab('Create Exam');
+  };
+
+  const handleOpenNewFolderModal = () => {
+    setNewFolderClass(selectedClassFolder || '11th');
+    setNewFolderStream(selectedStreamFolder || 'JEE');
+    setNewFolderName('');
+    setNewFolderDesc('');
+    setShowNewFolderModal(true);
+  };
+
+  const handleCreateCustomFolder = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newFolderName.trim();
+    if (!trimmed) {
+      showToast('Please enter a folder name.', 'error');
+      return;
+    }
+    const streamDef = STREAM_FOLDERS.find(s => s.key === newFolderStream);
+    const created = addFolder({
+      name: trimmed,
+      description: newFolderDesc.trim() || `Class ${newFolderClass} ${newFolderStream} folder`,
+      category: streamDef?.defaultTag || 'JEE Mains',
+      targetClass: newFolderClass,
+      color: newFolderClass === '12th' ? 'indigo' : 'blue'
+    });
+    setShowNewFolderModal(false);
+    setNewFolderName('');
+    setNewFolderDesc('');
+    setViewMode('folders');
+    setSelectedClassFolder(newFolderClass);
+    setSelectedStreamFolder(newFolderStream);
+    setSelectedCustomFolderId(created.id);
+  };
+
+  const handleDeleteCustomFolder = (folder: ExamFolder) => {
+    deleteFolder(folder.id);
+    if (selectedCustomFolderId === folder.id) {
+      setSelectedCustomFolderId(null);
+    }
+  };
 
   const handleClone = (exam: Exam) => {
     const resolvedQs = resolveExamQuestions(exam, questions);
@@ -176,17 +366,26 @@ export const ExamManagementView: React.FC = () => {
     const negMarks = editingExam.negativeMarks !== undefined ? editingExam.negativeMarks : -1;
     const resolvedQs = resolveExamQuestions(editingExam, questions);
     const updatedTotalMarks = resolvedQs.length > 0 ? resolvedQs.length * posMarks : editingExam.totalMarks;
+    const autoMeta = getAutoFolderMeta({
+      targetClass: editingExam.targetClass,
+      examCategory: editingExam.examCategory,
+      title: editingExam.title
+    });
+    const matchedCustom = customFolders.find(f => f.id === editingExam.folderId);
     updateExam(editingExam.id, {
       title: editingExam.title,
       durationMinutes: editingExam.durationMinutes,
-      targetClass: editingExam.targetClass,
+      targetClass: autoMeta.classFolder,
       examCategory: normalizeExamTag(editingExam.examCategory),
       positiveMarks: posMarks,
       negativeMarks: negMarks,
       totalMarks: updatedTotalMarks,
-      folderName: editingExam.folderName
+      folderId: matchedCustom ? matchedCustom.id : autoMeta.folderId,
+      folderName: matchedCustom ? matchedCustom.name : autoMeta.folderName
     });
-    showToast(`Exam "${editingExam.title}" updated (${normalizeExamTag(editingExam.examCategory)}, +${posMarks}/${negMarks}).`);
+    showToast(
+      `Exam "${editingExam.title}" updated & filed in ${matchedCustom ? matchedCustom.name : autoMeta.folderName}.`
+    );
     setEditingExam(null);
   };
 
@@ -771,15 +970,19 @@ export const ExamManagementView: React.FC = () => {
       {/* Top Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <div className="text-xs font-mono font-medium tracking-widest text-gray-400 uppercase mb-1">
-            // ASSESSMENTS
-          </div>
-          <h1 className="text-2xl font-extrabold text-gray-950 tracking-tight">
+          <p className="text-xs font-medium text-slate-500 mb-1">
+            Assessments
+          </p>
+          <h1 className="text-2xl font-bold text-slate-950 tracking-tight">
             Exam Management
           </h1>
-          <p className="text-xs text-gray-500 font-mono mt-1">
-            {exams.length} exams · {liveCount} live
-          </p>
+          <div className="flex items-center gap-2 text-xs text-slate-500 mt-1 tabular-nums">
+            <span>{exams.length} {exams.length === 1 ? 'exam' : 'exams'}</span>
+            <span aria-hidden="true">·</span>
+            <span>{liveCount} live</span>
+            <span aria-hidden="true">·</span>
+            <span>Auto-sorted into Class 11th &amp; 12th folders</span>
+          </div>
         </div>
 
         {/* Action Buttons Top Right */}
@@ -789,7 +992,7 @@ export const ExamManagementView: React.FC = () => {
               type="button"
               onClick={() => syncAllExamsToCloud()}
               disabled={isCloudSyncing}
-              className="px-3 py-2 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 font-semibold text-xs rounded flex items-center space-x-1.5 cursor-pointer transition"
+              className="px-3.5 py-2 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 font-semibold text-xs rounded-md flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap shrink-0"
               title={`Connected to Cloud Sync (${firebaseAdminEmail})`}
             >
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
@@ -802,7 +1005,7 @@ export const ExamManagementView: React.FC = () => {
                 const res = await signInAdminWithGoogle();
                 if (!res.success && res.error) showToast(res.error, 'error');
               }}
-              className="px-3 py-2 bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 font-bold text-xs rounded flex items-center space-x-1.5 cursor-pointer transition"
+              className="px-3.5 py-2 bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 font-bold text-xs rounded-md flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap shrink-0"
               title="Sign in with Google so shared links work across all student mobiles"
             >
               <AlertCircle className="w-3.5 h-3.5 text-amber-600" />
@@ -812,8 +1015,8 @@ export const ExamManagementView: React.FC = () => {
 
           <button
             type="button"
-            onClick={() => setActiveAdminTab('Create Exam')}
-            className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 text-white font-semibold text-xs rounded flex items-center space-x-1.5 cursor-pointer shadow-2xs transition"
+            onClick={openCreateExamForActiveContext}
+            className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 text-white font-semibold text-xs rounded-md flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Create Exam</span>
@@ -821,62 +1024,571 @@ export const ExamManagementView: React.FC = () => {
         </div>
       </div>
 
-      {/* Clean Search, Exam Tag & Status Bar */}
-      <div className="space-y-2.5 border-b border-gray-200 pb-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="relative max-w-sm w-full">
-            <Search className="w-3.5 h-3.5 text-gray-400 absolute left-3 top-2.5" />
-            <input
-              type="text"
-              placeholder="Search exams by title, code, or tag..."
-              value={searchQuery}
-              onChange={e => setSearchQuery(e.target.value)}
-              className="w-full pl-8 pr-3 py-1.5 bg-white border border-gray-300 rounded text-xs text-gray-900 focus:outline-none focus:border-[#002FA7]"
-            />
-          </div>
-
-          <div className="flex items-center space-x-2">
-            {(['All', 'Live', 'Draft'] as const).map(tab => (
+      {/* View Mode Switcher, Breadcrumb Trail & Filter Bar */}
+      <div className="space-y-3 border-b border-slate-200 pb-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          {/* Left: View Toggle + Breadcrumbs */}
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="inline-flex items-center p-1 bg-slate-100 rounded-md border border-slate-200">
               <button
-                key={tab}
                 type="button"
-                onClick={() => setStatusFilter(tab)}
-                className={`px-3 py-1 rounded text-xs font-semibold cursor-pointer transition ${
-                  statusFilter === tab
-                    ? 'bg-[#002FA7] text-white shadow-2xs'
-                    : 'bg-white border border-gray-200 text-gray-600 hover:bg-gray-50'
+                onClick={() => setViewMode('folders')}
+                className={`px-3 py-1.5 rounded text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap shrink-0 ${
+                  viewMode === 'folders'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                {tab}
+                <Folder className="w-3.5 h-3.5" />
+                <span>Folders</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('all')}
+                className={`px-3 py-1.5 rounded text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap shrink-0 ${
+                  viewMode === 'all'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+                <span>All Exams ({exams.length})</span>
+              </button>
+            </div>
+
+            {viewMode === 'folders' && (
+              <nav aria-label="Folder breadcrumbs" className="flex flex-wrap items-center gap-1.5 text-xs text-slate-600">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedClassFolder(null);
+                    setSelectedStreamFolder(null);
+                    setSelectedCustomFolderId(null);
+                    setJeeSubFilter('All');
+                  }}
+                  className={`cursor-pointer transition whitespace-nowrap ${
+                    !selectedClassFolder && !selectedCustomFolderId
+                      ? 'font-bold text-slate-950'
+                      : 'hover:text-[#002FA7] hover:underline'
+                  }`}
+                >
+                  All Folders
+                </button>
+
+                {selectedClassFolder && (
+                  <>
+                    <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedStreamFolder(null);
+                        setSelectedCustomFolderId(null);
+                        setJeeSubFilter('All');
+                      }}
+                      className={`cursor-pointer transition whitespace-nowrap ${
+                        !selectedStreamFolder && !selectedCustomFolderId
+                          ? 'font-bold text-slate-950'
+                          : 'hover:text-[#002FA7] hover:underline'
+                      }`}
+                    >
+                      {selectedClassFolder === 'Repeater' ? 'Repeater / Dropper' : `Class ${selectedClassFolder}`}
+                    </button>
+                  </>
+                )}
+
+                {selectedStreamFolder && (
+                  <>
+                    <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <button
+                      type="button"
+                      onClick={() => setSelectedCustomFolderId(null)}
+                      className={`cursor-pointer transition whitespace-nowrap ${
+                        !selectedCustomFolderId
+                          ? 'font-bold text-[#002FA7]'
+                          : 'hover:text-[#002FA7] hover:underline'
+                      }`}
+                    >
+                      {selectedStreamFolder}
+                    </button>
+                  </>
+                )}
+
+                {activeCustomFolder && (
+                  <>
+                    <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span className="font-bold text-[#002FA7] whitespace-nowrap">
+                      {activeCustomFolder.name}
+                    </span>
+                  </>
+                )}
+              </nav>
+            )}
+          </div>
+
+          {/* Right: Search & Status */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-full sm:w-64">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+              <input
+                type="text"
+                placeholder="Search exams or codes..."
+                value={searchQuery}
+                onChange={e => setSearchQuery(e.target.value)}
+                className="w-full pl-8 pr-3 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-900 focus:outline-none focus:border-[#002FA7]"
+              />
+            </div>
+
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md border border-slate-200">
+              {(['All', 'Live', 'Draft'] as const).map(tab => (
+                <button
+                  key={tab}
+                  type="button"
+                  onClick={() => setStatusFilter(tab)}
+                  className={`px-2.5 py-1 rounded text-xs font-semibold cursor-pointer transition whitespace-nowrap shrink-0 ${
+                    statusFilter === tab
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tab}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* All Exams Flat Mode Tag Filter */}
+        {viewMode === 'all' && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+            <span className="text-xs font-medium text-slate-500 mr-1">Track:</span>
+            {(['All', 'JEE Mains', 'JEE Advanced', 'MHT-CET', 'NEET'] as const).map(tag => (
+              <button
+                key={tag}
+                type="button"
+                onClick={() => setTagFilter(tag)}
+                className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer transition whitespace-nowrap shrink-0 ${
+                  tagFilter === tag
+                    ? 'bg-slate-900 text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                {tag === 'All' ? 'All Tracks' : tag}
               </button>
             ))}
           </div>
-        </div>
-
-        {/* Exam Tag Filter Row */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] font-mono font-bold text-gray-500 uppercase mr-1">Exam Tag:</span>
-          {(['All', 'JEE Mains', 'JEE Advanced', 'MHT-CET', 'NEET'] as const).map(tag => (
-            <button
-              key={tag}
-              type="button"
-              onClick={() => setTagFilter(tag)}
-              className={`px-2.5 py-0.5 rounded text-[11px] font-semibold cursor-pointer transition ${
-                tagFilter === tag
-                  ? 'bg-slate-900 text-white'
-                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-              }`}
-            >
-              {tag === 'All' ? 'All Tags' : tag}
-            </button>
-          ))}
-        </div>
+        )}
       </div>
 
-      {/* 3-Column Exam Cards Grid - Dynamic and Deletable */}
-      {filteredExams.length === 0 ? (
-        <div className="bg-white border border-gray-200 rounded p-12 text-center text-gray-500">
-          No exams found in this folder. Click &quot;Create Exam&quot; to add one.
+      {/* FOLDER EXPLORER — LEVEL 1: Pre-made Auto-Assigned Class Folders (11th, 12th, Repeater) */}
+      {viewMode === 'folders' && !selectedClassFolder && !selectedCustomFolderId && !searchQuery.trim() && (
+        <div className="space-y-5">
+          <div className="space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+              <h2 className="text-sm font-bold text-slate-900">Class Folders</h2>
+              <span className="text-xs text-slate-500">
+                New exams auto-assign into the matching Class &amp; JEE / MHT-CET / NEET folder
+              </span>
+            </div>
+
+            {/* Primary Pre-Made Folders: Class 11th & Class 12th */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {CLASS_FOLDERS.filter(c => c.primary).map(cls => {
+                const clsExams = getExamsInClass(cls.key);
+                const clsLive = clsExams.filter(isExamLive).length;
+
+                return (
+                  <div
+                    key={cls.key}
+                    className="bg-white border border-slate-200 rounded-lg p-5 hover:border-[#002FA7]/50 transition-colors flex flex-col justify-between gap-4"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedClassFolder(cls.key);
+                        setSelectedStreamFolder(null);
+                        setSelectedCustomFolderId(null);
+                        setJeeSubFilter('All');
+                      }}
+                      className="text-left w-full flex items-start justify-between gap-3 cursor-pointer group"
+                    >
+                      <div className="flex items-start gap-3.5 min-w-0">
+                        <div className="w-11 h-11 rounded-lg bg-blue-50 border border-blue-100 flex items-center justify-center text-[#002FA7] shrink-0 group-hover:bg-[#002FA7] group-hover:text-white transition-colors">
+                          <Folder className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0">
+                          <h3 className="text-base font-bold text-slate-950 group-hover:text-[#002FA7] transition-colors">
+                            {cls.label}
+                          </h3>
+                          <p className="text-xs text-slate-500 mt-0.5">{cls.subtitle}</p>
+                          <div className="flex items-center gap-2 text-xs text-slate-600 mt-2 tabular-nums font-medium">
+                            <span>{clsExams.length} {clsExams.length === 1 ? 'exam' : 'exams'}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-emerald-700">{clsLive} live</span>
+                          </div>
+                        </div>
+                      </div>
+                      <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-[#002FA7] shrink-0 mt-1" />
+                    </button>
+
+                    {/* Pre-made Auto-Assigned Subfolders: JEE, MHT-CET, NEET */}
+                    <div className="pt-3 border-t border-slate-100 grid grid-cols-3 gap-2">
+                      {STREAM_FOLDERS.map(stream => {
+                        const sCount = getExamsInClassAndStream(cls.key, stream.key).length;
+                        return (
+                          <button
+                            key={stream.key}
+                            type="button"
+                            onClick={() => {
+                              setSelectedClassFolder(cls.key);
+                              setSelectedStreamFolder(stream.key);
+                              setSelectedCustomFolderId(null);
+                              setJeeSubFilter('All');
+                            }}
+                            className="px-3 py-2.5 rounded-md bg-slate-50 hover:bg-blue-50 border border-slate-200 hover:border-blue-300 text-left cursor-pointer transition-colors"
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-xs font-bold text-slate-900 truncate">{stream.label}</span>
+                              <span className="text-xs font-mono font-bold text-[#002FA7] tabular-nums">{sCount}</span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 font-mono mt-0.5">{stream.scheme}</div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Secondary Pre-Made Folder: Repeater / Dropper */}
+            {CLASS_FOLDERS.filter(c => !c.primary).map(cls => {
+              const clsExams = getExamsInClass(cls.key);
+              const clsLive = clsExams.filter(isExamLive).length;
+              return (
+                <div
+                  key={cls.key}
+                  className="bg-white border border-slate-200 rounded-lg px-4 py-3.5 hover:border-[#002FA7]/50 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedClassFolder(cls.key);
+                      setSelectedStreamFolder(null);
+                      setSelectedCustomFolderId(null);
+                      setJeeSubFilter('All');
+                    }}
+                    className="flex items-center gap-3 min-w-0 text-left cursor-pointer group"
+                  >
+                    <div className="w-9 h-9 rounded-md bg-slate-100 flex items-center justify-center text-slate-700 shrink-0 group-hover:bg-[#002FA7] group-hover:text-white transition-colors">
+                      <Folder className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-sm font-bold text-slate-900 group-hover:text-[#002FA7] transition-colors">
+                        {cls.label}
+                      </div>
+                      <div className="flex items-center gap-2 text-xs text-slate-500 tabular-nums">
+                        <span>{clsExams.length} {clsExams.length === 1 ? 'exam' : 'exams'}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{clsLive} live</span>
+                      </div>
+                    </div>
+                  </button>
+
+                  <div className="flex items-center gap-2">
+                    {STREAM_FOLDERS.map(stream => {
+                      const sCount = getExamsInClassAndStream(cls.key, stream.key).length;
+                      return (
+                        <button
+                          key={stream.key}
+                          type="button"
+                          onClick={() => {
+                            setSelectedClassFolder(cls.key);
+                            setSelectedStreamFolder(stream.key);
+                            setSelectedCustomFolderId(null);
+                            setJeeSubFilter('All');
+                          }}
+                          className="px-2.5 py-1.5 rounded-md bg-slate-50 hover:bg-blue-50 border border-slate-200 hover:border-blue-300 text-xs font-semibold text-slate-800 flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
+                        >
+                          <span>{stream.label}</span>
+                          <span className="font-mono font-bold text-[#002FA7] tabular-nums">{sCount}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Genuine User-Created Custom Folders (only shown if admin explicitly added any) */}
+          {customFolders.length > 0 && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-slate-900">Custom Folders</h2>
+                <button
+                  type="button"
+                  onClick={handleOpenNewFolderModal}
+                  className="text-xs font-semibold text-[#002FA7] hover:underline cursor-pointer"
+                >
+                  + New Custom Folder
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {customFolders.map(f => {
+                  const fExams = getExamsInCustomFolder(f);
+                  const fClass = normalizeClassFolder(f.targetClass, f.name);
+                  const fStream = normalizeStreamFolder(f.category, f.name);
+                  return (
+                    <div
+                      key={f.id}
+                      className="bg-white border border-slate-200 rounded-lg p-4 hover:border-[#002FA7]/50 transition-colors flex items-start justify-between gap-2"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedClassFolder(fClass);
+                          setSelectedStreamFolder(fStream);
+                          setSelectedCustomFolderId(f.id);
+                        }}
+                        className="flex items-start gap-3 text-left min-w-0 flex-1 cursor-pointer group"
+                      >
+                        <div className="w-9 h-9 rounded-md bg-blue-50 text-[#002FA7] flex items-center justify-center shrink-0">
+                          <FolderOpen className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-sm font-bold text-slate-900 group-hover:text-[#002FA7] truncate">
+                            {f.name}
+                          </div>
+                          <div className="flex items-center gap-1.5 text-xs text-slate-500 mt-0.5 tabular-nums">
+                            <span>{fClass === 'Repeater' ? 'Repeater' : `Class ${fClass}`}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{fStream}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-medium text-slate-700">{fExams.length} {fExams.length === 1 ? 'exam' : 'exams'}</span>
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteCustomFolder(f)}
+                        className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded cursor-pointer shrink-0"
+                        title="Delete custom folder"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* FOLDER EXPLORER — LEVEL 2 & 3: Inside Class Folder -> Stream Folders (JEE / MHT-CET / NEET) + Auto-Assigned Exams */}
+      {viewMode === 'folders' && (selectedClassFolder || selectedCustomFolderId) && (
+        <div className="space-y-5">
+          {/* Folder Context Action Header */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50 border border-slate-200 rounded-lg px-4 py-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => {
+                  if (selectedCustomFolderId) {
+                    setSelectedCustomFolderId(null);
+                  } else if (selectedStreamFolder) {
+                    setSelectedStreamFolder(null);
+                    setJeeSubFilter('All');
+                  } else {
+                    setSelectedClassFolder(null);
+                  }
+                }}
+                className="px-2.5 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 rounded-md text-xs font-semibold text-slate-700 flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Back</span>
+              </button>
+              <div className="min-w-0">
+                <h2 className="text-sm font-bold text-slate-950 truncate">
+                  {activeCustomFolder
+                    ? activeCustomFolder.name
+                    : selectedStreamFolder
+                    ? `${selectedClassFolder === 'Repeater' ? 'Repeater' : `Class ${selectedClassFolder}`} — ${selectedStreamFolder}`
+                    : selectedClassFolder === 'Repeater'
+                    ? 'Repeater / Dropper'
+                    : `Class ${selectedClassFolder}`}
+                </h2>
+                <div className="flex items-center gap-2 text-xs text-slate-500 tabular-nums">
+                  <span>{filteredExams.length} {filteredExams.length === 1 ? 'exam' : 'exams'}</span>
+                  {selectedStreamFolder && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{STREAM_FOLDERS.find(s => s.key === selectedStreamFolder)?.scheme}</span>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {selectedStreamFolder === 'JEE' && !selectedCustomFolderId && (
+                <div className="inline-flex items-center p-0.5 bg-white border border-slate-200 rounded-md">
+                  {(['All', 'JEE Mains', 'JEE Advanced'] as const).map(sub => (
+                    <button
+                      key={sub}
+                      type="button"
+                      onClick={() => setJeeSubFilter(sub)}
+                      className={`px-2.5 py-1 rounded text-xs font-semibold cursor-pointer transition whitespace-nowrap ${
+                        jeeSubFilter === sub
+                          ? 'bg-[#002FA7] text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {sub === 'All' ? 'All JEE' : sub}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={handleOpenNewFolderModal}
+                className="px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 font-semibold text-xs rounded-md flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap shrink-0"
+              >
+                <FolderPlus className="w-3.5 h-3.5 text-slate-600" />
+                <span>New Subfolder</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={openCreateExamForActiveContext}
+                className="px-3 py-1.5 bg-[#002FA7] hover:bg-blue-800 text-white font-semibold text-xs rounded-md flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>
+                  Create {selectedClassFolder === 'Repeater' ? 'Repeater' : selectedClassFolder || ''}{' '}
+                  {selectedStreamFolder || ''} Exam
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {/* Pre-made Stream Subfolders (JEE, MHT-CET, NEET) when viewing Class root */}
+          {selectedClassFolder && !selectedStreamFolder && !selectedCustomFolderId && (
+            <div className="space-y-3">
+              <h3 className="text-xs font-bold text-slate-700">
+                Exam Folders inside {selectedClassFolder === 'Repeater' ? 'Repeater' : `Class ${selectedClassFolder}`}
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {STREAM_FOLDERS.map(stream => {
+                  const streamExams = getExamsInClassAndStream(selectedClassFolder, stream.key);
+                  const streamLive = streamExams.filter(isExamLive).length;
+                  return (
+                    <button
+                      key={stream.key}
+                      type="button"
+                      onClick={() => {
+                        setSelectedStreamFolder(stream.key);
+                        setJeeSubFilter('All');
+                      }}
+                      className="bg-white border border-slate-200 rounded-lg p-4 hover:border-[#002FA7] transition-colors text-left cursor-pointer group"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="w-9 h-9 rounded-md bg-blue-50 text-[#002FA7] flex items-center justify-center group-hover:bg-[#002FA7] group-hover:text-white transition-colors">
+                          <Folder className="w-4 h-4" />
+                        </div>
+                        <span className="text-xs font-mono font-semibold text-slate-500">{stream.scheme}</span>
+                      </div>
+                      <div className="mt-3">
+                        <div className="text-sm font-bold text-slate-950 group-hover:text-[#002FA7] transition-colors">
+                          {stream.label}
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-1">{stream.shortDesc}</p>
+                        <div className="flex items-center gap-1.5 text-xs text-slate-600 mt-2 tabular-nums font-medium">
+                          <span>{streamExams.length} {streamExams.length === 1 ? 'exam' : 'exams'}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-emerald-700">{streamLive} live</span>
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Optional Custom Subfolders inside this Class / Stream */}
+          {!selectedCustomFolderId && customFoldersForActiveClass.length > 0 && (
+            <div className="space-y-2.5">
+              <h3 className="text-xs font-bold text-slate-700">
+                Custom Subfolders
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {customFoldersForActiveClass.map(f => {
+                  const fExams = getExamsInCustomFolder(f);
+                  return (
+                    <div
+                      key={f.id}
+                      className="bg-white border border-slate-200 rounded-lg px-3.5 py-3 hover:border-[#002FA7]/50 transition-colors flex items-center justify-between gap-2"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setSelectedCustomFolderId(f.id)}
+                        className="flex items-center gap-2.5 text-left min-w-0 flex-1 cursor-pointer group"
+                      >
+                        <FolderOpen className="w-4 h-4 text-[#002FA7] shrink-0" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-slate-900 group-hover:text-[#002FA7] truncate">
+                            {f.name}
+                          </div>
+                          <div className="text-[11px] text-slate-500 tabular-nums">
+                            {normalizeStreamFolder(f.category, f.name)} · {fExams.length} {fExams.length === 1 ? 'exam' : 'exams'}
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteCustomFolder(f)}
+                        className="p-1 text-slate-400 hover:text-red-600 rounded cursor-pointer"
+                        title="Delete subfolder"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Auto-Assigned Exams Section Header inside Active Folder */}
+          <div className="flex items-center justify-between pt-1">
+            <h3 className="text-xs font-bold text-slate-700">
+              Exams in this Folder ({filteredExams.length})
+            </h3>
+          </div>
+        </div>
+      )}
+
+      {/* 3-Column Exam Cards Grid (Shown inside an opened folder, during search, or in All Exams mode) */}
+      {(viewMode === 'all' || selectedClassFolder || selectedCustomFolderId || searchQuery.trim()) && (
+      filteredExams.length === 0 ? (
+        <div className="bg-white border border-slate-200 rounded-lg p-10 text-center space-y-3">
+          <p className="text-sm font-semibold text-slate-800">
+            No exams in this folder yet
+          </p>
+          <p className="text-xs text-slate-500 max-w-md mx-auto">
+            Any {selectedClassFolder ? `Class ${selectedClassFolder} ` : ''}{selectedStreamFolder || ''} exam you create will automatically appear right here.
+          </p>
+          <div className="flex items-center justify-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={openCreateExamForActiveContext}
+              className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 text-white font-semibold text-xs rounded-md cursor-pointer"
+            >
+              + Create Exam
+            </button>
+          </div>
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -904,8 +1616,8 @@ export const ExamManagementView: React.FC = () => {
                     >
                       {card.status ? card.status.toUpperCase() : 'LIVE'}
                     </span>
-                    <span className="px-2 py-0.5 bg-gray-100 text-gray-600 font-mono text-[10px] rounded border border-gray-200">
-                      {card.targetClass || '11th'}
+                    <span className="px-2 py-0.5 bg-gray-100 text-gray-700 font-mono text-[10px] rounded border border-gray-200">
+                      {resolveExamClassFolder(card)} / {resolveExamStreamFolder(card)}
                     </span>
                     <span className="px-2 py-0.5 bg-gray-100 text-gray-600 font-mono text-[10px] rounded border border-gray-200 flex items-center space-x-1">
                       <Users className="w-3 h-3 text-gray-500" />
@@ -1166,6 +1878,104 @@ export const ExamManagementView: React.FC = () => {
             );
           })}
         </div>
+      ))}
+
+      {/* Create Optional Custom Subfolder Modal */}
+      {showNewFolderModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-2xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-lg border border-slate-200 shadow-2xl max-w-md w-full p-6 space-y-4 font-sans text-xs">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div className="flex items-center gap-2">
+                <FolderPlus className="w-4 h-4 text-[#002FA7]" />
+                <h3 className="font-bold text-sm text-slate-950">Create Custom Subfolder</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowNewFolderModal(false)}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateCustomFolder} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Subfolder Name *
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. Calculus Mock Series or Weekly Tests"
+                  value={newFolderName}
+                  onChange={e => setNewFolderName(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-md text-xs text-slate-900 focus:outline-none focus:border-[#002FA7]"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Class Folder *
+                  </label>
+                  <select
+                    value={newFolderClass}
+                    onChange={e => setNewFolderClass(e.target.value as ClassFolderKey)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-md text-xs text-slate-900 bg-white"
+                  >
+                    <option value="11th">Class 11th</option>
+                    <option value="12th">Class 12th</option>
+                    <option value="Repeater">Repeater / Dropper</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Exam Folder (JEE / CET) *
+                  </label>
+                  <select
+                    value={newFolderStream}
+                    onChange={e => setNewFolderStream(e.target.value as StreamFolderKey)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-md text-xs text-slate-900 bg-white"
+                  >
+                    <option value="JEE">JEE</option>
+                    <option value="MHT-CET">MHT-CET</option>
+                    <option value="NEET">NEET</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Description (optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="Short note about papers in this folder"
+                  value={newFolderDesc}
+                  onChange={e => setNewFolderDesc(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-md text-xs text-slate-900 focus:outline-none focus:border-[#002FA7]"
+                />
+              </div>
+
+              <div className="pt-2 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowNewFolderModal(false)}
+                  className="px-3.5 py-2 border border-slate-300 rounded-md text-slate-700 hover:bg-slate-50 cursor-pointer font-medium"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 text-white font-semibold rounded-md cursor-pointer"
+                >
+                  Create Subfolder
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
 
       {/* Edit Exam Modal */}
@@ -1217,14 +2027,13 @@ export const ExamManagementView: React.FC = () => {
                     Target Class
                   </label>
                   <select
-                    value={editingExam.targetClass || '11th'}
+                    value={normalizeClassFolder(editingExam.targetClass, editingExam.title)}
                     onChange={e => setEditingExam({ ...editingExam, targetClass: e.target.value })}
                     className="w-full px-3 py-2 border border-gray-300 rounded text-xs text-gray-900 bg-white"
                   >
-                    <option value="11th">11th</option>
-                    <option value="12th">12th</option>
-                    <option value="Repeater">Repeater</option>
-                    <option value="Foundation">Foundation</option>
+                    <option value="11th">Class 11th</option>
+                    <option value="12th">Class 12th</option>
+                    <option value="Repeater">Repeater / Dropper</option>
                   </select>
                 </div>
               </div>
@@ -1289,14 +2098,46 @@ export const ExamManagementView: React.FC = () => {
 
               <div>
                 <label className="block text-xs font-semibold text-gray-700 mb-1">
-                  Folder Name
+                  Auto-Assigned Folder
                 </label>
-                <input
-                  type="text"
-                  value={editingExam.folderName}
-                  onChange={e => setEditingExam({ ...editingExam, folderName: e.target.value })}
-                  className="w-full px-3 py-2 border border-gray-300 rounded text-xs text-gray-900 focus:outline-none focus:border-blue-600"
-                />
+                {customFolders.length > 0 ? (
+                  <select
+                    value={customFolders.some(f => f.id === editingExam.folderId) ? editingExam.folderId : ''}
+                    onChange={e => {
+                      const picked = customFolders.find(f => f.id === e.target.value);
+                      setEditingExam({
+                        ...editingExam,
+                        folderId: picked ? picked.id : '',
+                        folderName: picked ? picked.name : ''
+                      });
+                    }}
+                    className="w-full px-3 py-2 border border-blue-300 rounded text-xs text-[#002FA7] font-semibold bg-blue-50/60"
+                  >
+                    <option value="">
+                      Auto: {getAutoFolderMeta({
+                        targetClass: editingExam.targetClass,
+                        examCategory: editingExam.examCategory,
+                        title: editingExam.title
+                      }).folderName}
+                    </option>
+                    {customFolders.map(f => (
+                      <option key={f.id} value={f.id}>
+                        Custom: {f.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div className="w-full px-3 py-2 border border-blue-200 rounded bg-blue-50/70 text-[#002FA7] font-semibold flex items-center gap-1.5">
+                    <FolderCheck className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {getAutoFolderMeta({
+                        targetClass: editingExam.targetClass,
+                        examCategory: editingExam.examCategory,
+                        title: editingExam.title
+                      }).folderName}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="pt-2 flex justify-end space-x-2">

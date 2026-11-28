@@ -12,40 +12,79 @@ export interface SupabaseExamSyncResult {
 }
 
 let cachedSupabaseEnabled: boolean | null = null;
+let cachedFalseUntil = 0;
 let healthCheckInFlight: Promise<boolean> | null = null;
 
+function isVercelHosted(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (window.location.hostname || '').toLowerCase().endsWith('.vercel.app');
+}
+
 /**
- * Checks once per session whether /api/cloud-sync is configured with Supabase on the server.
+ * Checks whether /api/cloud-sync is configured with Supabase on the server.
  * When true, all cloud reads/writes bypass Firestore completely (zero Firestore daily quota usage!).
+ * Uses ?fast=1 with a generous timeout + retry and NEVER permanently caches false on transient timeouts/cold starts.
  */
 export async function isSupabaseCloudEnabled(): Promise<boolean> {
-  if (cachedSupabaseEnabled !== null) return cachedSupabaseEnabled;
+  if (cachedSupabaseEnabled === true) return true;
+  if (cachedSupabaseEnabled === false && Date.now() < cachedFalseUntil) return false;
   if (healthCheckInFlight) return healthCheckInFlight;
 
   healthCheckInFlight = (async () => {
-    try {
+    const attemptHealth = async (timeoutMs: number): Promise<'enabled' | 'disabled' | 'transient'> => {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = controller ? setTimeout(() => controller.abort(), 3500) : null;
-      const res = await fetch('/api/cloud-sync?action=health', {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-        ...(controller ? { signal: controller.signal } : {})
-      });
-      if (timer) clearTimeout(timer);
-      if (!res.ok) {
+      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      try {
+        const res = await fetch('/api/cloud-sync?action=health&fast=1', {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          ...(controller ? { signal: controller.signal } : {})
+        });
+        if (timer) clearTimeout(timer);
+        if (!res.ok) {
+          // 404/405 means static/non-Vercel host without /api/cloud-sync
+          if (res.status === 404 || res.status === 405) return 'disabled';
+          return 'transient';
+        }
+        const text = await res.text();
+        if (!text || text.trim().startsWith('<')) {
+          return 'disabled';
+        }
+        const json = JSON.parse(text);
+        if (json && json.configured === true && json.provider === 'supabase') {
+          return 'enabled';
+        }
+        if (json && json.configured === false) {
+          return 'disabled';
+        }
+        return 'transient';
+      } catch {
+        if (timer) clearTimeout(timer);
+        return 'transient';
+      }
+    };
+
+    try {
+      let status = await attemptHealth(12000);
+      if (status === 'transient') {
+        await new Promise(resolve => setTimeout(resolve, 400));
+        status = await attemptHealth(12000);
+      }
+
+      if (status === 'enabled') {
+        cachedSupabaseEnabled = true;
+        return true;
+      }
+      if (status === 'disabled') {
         cachedSupabaseEnabled = false;
+        cachedFalseUntil = Date.now() + 30_000;
         return false;
       }
-      const text = await res.text();
-      if (!text || text.trim().startsWith('<')) {
-        cachedSupabaseEnabled = false;
-        return false;
+      // Transient cold-start/network error on Vercel: prefer Supabase proxy instead of falling back to quota-exhausted Firestore
+      if (isVercelHosted()) {
+        return true;
       }
-      const json = JSON.parse(text);
-      cachedSupabaseEnabled = Boolean(json && json.configured === true && json.provider === 'supabase');
-      return cachedSupabaseEnabled;
-    } catch {
-      cachedSupabaseEnabled = false;
+      cachedSupabaseEnabled = null;
       return false;
     } finally {
       healthCheckInFlight = null;

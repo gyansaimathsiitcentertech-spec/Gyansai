@@ -137,7 +137,8 @@ export const CreateFolderModal: React.FC = () => {
     const createdFolder = addFolder({
       name: effectiveFolderName,
       description: instructions,
-      category: examCategory
+      category: examCategory,
+      targetClass: normalizedClass
     });
 
     const posMarks = selectedTag.includes('+2') ? 2 : 4;

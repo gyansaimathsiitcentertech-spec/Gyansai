@@ -16,7 +16,8 @@ import {
   Filter,
   Link as LinkIcon,
   Sparkles,
-  Plus
+  Plus,
+  FolderCheck
 } from 'lucide-react';
 import { ExamSection } from '../../types';
 import {
@@ -27,41 +28,130 @@ import {
   matchesQuestionCategoryFilter,
   normalizeExamTag
 } from '../../utils/imageCompress';
+import {
+  detectClassFromText,
+  detectExamTagFromText,
+  getAutoFolderMeta,
+  getRealCustomFolders
+} from '../../utils/examFolders';
 
 export const CreateExamView: React.FC = () => {
   const {
     folders,
     batches,
     questions,
+    testSeries,
+    courses,
     addExam,
+    updateTestSeries,
+    updateCourse,
     setActiveAdminTab,
     setActiveExamIdForShare,
     showToast
   } = usePortal();
 
+  const prefillFolderContext = useMemo(() => {
+    try {
+      const raw = sessionStorage.getItem('gyansai_prefill_exam_folder');
+      if (!raw) return null;
+      sessionStorage.removeItem('gyansai_prefill_exam_folder');
+      return JSON.parse(raw) as {
+        targetClass?: string;
+        examCategory?: string;
+        folderId?: string;
+        folderName?: string;
+      };
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const initialClass: '11th' | '12th' | 'Repeater / Dropper' =
+    prefillFolderContext?.targetClass === '12th'
+      ? '12th'
+      : prefillFolderContext?.targetClass === 'Repeater'
+      ? 'Repeater / Dropper'
+      : '11th';
+
+  const initialCategory: 'JEE Mains' | 'JEE Advanced' | 'MHT-CET' | 'NEET' =
+    prefillFolderContext?.examCategory === 'MHT-CET' ||
+    prefillFolderContext?.examCategory === 'JEE Advanced' ||
+    prefillFolderContext?.examCategory === 'NEET'
+      ? prefillFolderContext.examCategory
+      : 'JEE Mains';
+
   const [title, setTitle] = useState('');
   const [code, setCode] = useState(`GYAN-IIT-${Math.floor(1000 + Math.random() * 9000)}`);
-  const [folderId, setFolderId] = useState(folders[0]?.id || 'folder-1');
-  const [targetClass, setTargetClass] = useState<'11th' | '12th' | 'Repeater / Dropper'>('11th');
-  const [examCategory, setExamCategory] = useState<'JEE Mains' | 'JEE Advanced' | 'MHT-CET' | 'NEET'>('JEE Mains');
-  const [durationMinutes, setDurationMinutes] = useState(180);
-  const [positiveMarks, setPositiveMarks] = useState(4);
-  const [negativeMarks, setNegativeMarks] = useState(-1);
+  const [customFolderId, setCustomFolderId] = useState(prefillFolderContext?.folderId || '');
+  const [targetClass, setTargetClass] = useState<'11th' | '12th' | 'Repeater / Dropper'>(initialClass);
+  const [examCategory, setExamCategory] = useState<'JEE Mains' | 'JEE Advanced' | 'MHT-CET' | 'NEET'>(initialCategory);
+  const [hasManualClassOverride, setHasManualClassOverride] = useState(Boolean(prefillFolderContext?.targetClass));
+  const [hasManualTagOverride, setHasManualTagOverride] = useState(Boolean(prefillFolderContext?.examCategory));
+  const [durationMinutes, setDurationMinutes] = useState(initialCategory === 'MHT-CET' ? 90 : 180);
+  const [positiveMarks, setPositiveMarks] = useState(initialCategory === 'MHT-CET' ? 2 : 4);
+  const [negativeMarks, setNegativeMarks] = useState(initialCategory === 'MHT-CET' ? 0 : -1);
   const [passPercentage, setPassPercentage] = useState(40);
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>(['batch-1']);
+  const [selectedTestSeriesIds, setSelectedTestSeriesIds] = useState<string[]>([]);
+  const [selectedCourseIds, setSelectedCourseIds] = useState<string[]>([]);
   const [isPublic, setIsPublic] = useState(true);
 
   const [selectedQuestionIds, setSelectedQuestionIds] = useState<string[]>(() => {
-    const class11th = questions.filter(q => q.targetClass === '11th' || q.tag?.includes('11th'));
-    return (class11th.length > 0 ? class11th : questions).slice(0, 8).map(q => q.id);
+    const clsKey = initialClass.includes('12') ? '12th' : '11th';
+    const matching = questions.filter(q => q.targetClass === clsKey || q.tag?.includes(clsKey));
+    return (matching.length > 0 ? matching : questions).slice(0, 8).map(q => q.id);
   });
   const [questionSearch, setQuestionSearch] = useState('');
   const [subjectFilter, setSubjectFilter] = useState('All');
-  const [classFilter, setClassFilter] = useState<'All' | '11th' | '12th' | 'CET'>('11th');
+  const [classFilter, setClassFilter] = useState<'All' | '11th' | '12th' | 'CET'>(
+    initialCategory === 'MHT-CET' ? 'CET' : initialClass.includes('12') ? '12th' : '11th'
+  );
 
-  const selectedFolder = folders.find(f => f.id === folderId) || folders[0];
+  const realCustomFolders = useMemo(() => getRealCustomFolders(folders), [folders]);
+
+  const autoFolderMeta = useMemo(
+    () =>
+      getAutoFolderMeta({
+        targetClass,
+        examCategory,
+        title
+      }),
+    [targetClass, examCategory, title]
+  );
+
+  const handleTitleChange = (nextTitle: string) => {
+    setTitle(nextTitle);
+    if (!hasManualClassOverride) {
+      const detectedCls = detectClassFromText(nextTitle);
+      if (detectedCls) {
+        const mappedCls: '11th' | '12th' | 'Repeater / Dropper' =
+          detectedCls === '12th' ? '12th' : detectedCls === 'Repeater' ? 'Repeater / Dropper' : '11th';
+        if (mappedCls !== targetClass) {
+          setTargetClass(mappedCls);
+          setClassFilter(mappedCls === '12th' ? '12th' : '11th');
+        }
+      }
+    }
+    if (!hasManualTagOverride) {
+      const detectedTag = detectExamTagFromText(nextTitle);
+      if (detectedTag && detectedTag !== examCategory) {
+        setExamCategory(detectedTag);
+        if (detectedTag === 'MHT-CET') {
+          setPositiveMarks(2);
+          setNegativeMarks(0);
+          setDurationMinutes(90);
+          setClassFilter('CET');
+        } else {
+          setPositiveMarks(4);
+          setNegativeMarks(-1);
+          setDurationMinutes(180);
+        }
+      }
+    }
+  };
 
   const handleTargetClassChange = (newClass: '11th' | '12th' | 'Repeater / Dropper') => {
+    setHasManualClassOverride(true);
     setTargetClass(newClass);
     const is12th = newClass.includes('12');
     const math = questions.filter(q => (q.subject || '').toLowerCase() === 'mathematics');
@@ -79,10 +169,12 @@ export const CreateExamView: React.FC = () => {
   };
 
   const handleExamCategoryChange = (tag: 'JEE Mains' | 'JEE Advanced' | 'MHT-CET' | 'NEET') => {
+    setHasManualTagOverride(true);
     setExamCategory(tag);
     if (tag === 'MHT-CET') {
       setPositiveMarks(2);
       setNegativeMarks(0);
+      setDurationMinutes(90);
     } else {
       setPositiveMarks(4);
       setNegativeMarks(-1);
@@ -174,17 +266,21 @@ export const CreateExamView: React.FC = () => {
     const examSlug = code.trim().replace(/[^a-zA-Z0-9_-]/g, '-');
     const shareUrl = `${origin}/?exam=${examSlug}`;
 
+    const matchedCustomFolder = customFolderId
+      ? realCustomFolders.find(f => f.id === customFolderId)
+      : undefined;
+
     const createdExam = addExam({
       title: title.trim(),
       code: code.trim(),
-      folderId: selectedFolder?.id || 'folder-1',
-      folderName: selectedFolder?.name || 'General Tests',
+      folderId: matchedCustomFolder?.id || autoFolderMeta.folderId,
+      folderName: matchedCustomFolder?.name || autoFolderMeta.folderName,
       batchIds: selectedBatchIds,
       durationMinutes: Number(durationMinutes),
       totalMarks: totalCalculatedMarks,
       positiveMarks: Number(positiveMarks),
       negativeMarks: Number(negativeMarks),
-      targetClass,
+      targetClass: autoFolderMeta.classFolder,
       examCategory: normalizeExamTag(examCategory),
       sections,
       questions: selectedQuestionObjects,
@@ -202,6 +298,28 @@ export const CreateExamView: React.FC = () => {
       passPercentage: Number(passPercentage)
     });
 
+    // Attach newly created exam to any selected Test Series and/or Courses
+    selectedTestSeriesIds.forEach(tsId => {
+      const ts = testSeries.find(item => item.id === tsId);
+      if (!ts) return;
+      const nextIds = Array.from(new Set([...(ts.examIds || []), createdExam.id]));
+      const nextCount = Math.max(ts.testsCount || 0, nextIds.length);
+      updateTestSeries(ts.id, {
+        examIds: nextIds,
+        testsCount: nextCount,
+        testCount: nextCount
+      });
+    });
+
+    selectedCourseIds.forEach(courseId => {
+      const crs = courses.find(item => item.id === courseId);
+      if (!crs) return;
+      const nextIds = Array.from(new Set([...(crs.examIds || []), createdExam.id]));
+      updateCourse(crs.id, {
+        examIds: nextIds
+      });
+    });
+
     // Sync exam to local Express server only when running on local dev/AI Studio backend
     if (isLocalBackendApiAvailable()) {
       try {
@@ -216,24 +334,40 @@ export const CreateExamView: React.FC = () => {
       } catch {}
     }
 
+    // Open the exact auto-assigned folder in Exam Management so admin sees it immediately
+    try {
+      sessionStorage.setItem(
+        'gyansai_open_exam_folder',
+        JSON.stringify({
+          classFolder: autoFolderMeta.classFolder,
+          streamFolder: autoFolderMeta.streamFolder,
+          customFolderId: matchedCustomFolder?.id || ''
+        })
+      );
+    } catch {
+      // ignore sessionStorage failures
+    }
+
     // Immediately present the unique exam link and share controls
     setActiveExamIdForShare(createdExam.id);
     setActiveAdminTab('Exam Management');
-    showToast(`Examination "${createdExam.title}" created with ${selectedQuestionIds.length} questions for Class ${targetClass}.`);
+    showToast(
+      `Exam "${createdExam.title}" auto-assigned to ${matchedCustomFolder ? matchedCustomFolder.name : autoFolderMeta.folderName}.`
+    );
   };
 
   return (
     <div className="max-w-4xl mx-auto space-y-6 text-xs font-sans">
       <div className="bg-white p-4 rounded-lg border border-slate-200 shadow-2xs flex items-center justify-between">
         <div>
-          <div className="text-[10px] font-mono font-bold tracking-widest text-[#002FA7] uppercase mb-0.5">
-            // ASSESSMENT BUILDER
-          </div>
-          <h2 className="text-xl font-extrabold text-slate-900 tracking-tight">
+          <p className="text-xs font-medium text-[#002FA7] mb-0.5">
+            Assessment Builder
+          </p>
+          <h2 className="text-xl font-bold text-slate-900 tracking-tight">
             Create Online Examination (CBT)
           </h2>
-          <p className="text-[11px] text-slate-500 font-mono">
-            Define exam parameters, target class, and assign dedicated questions
+          <p className="text-xs text-slate-500">
+            Exams automatically file into the matching Class &amp; JEE / MHT-CET / NEET folder
           </p>
         </div>
 
@@ -262,9 +396,9 @@ export const CreateExamView: React.FC = () => {
               <input
                 type="text"
                 required
-                placeholder="e.g. 12th Mathematics Integration & Calculus Unit Test"
+                placeholder="e.g. 11th JEE Mock Test 1 or 12th MHT-CET Full Paper"
                 value={title}
-                onChange={e => setTitle(e.target.value)}
+                onChange={e => handleTitleChange(e.target.value)}
                 className="w-full px-3 py-2 border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-[#002FA7]"
               />
             </div>
@@ -315,17 +449,27 @@ export const CreateExamView: React.FC = () => {
 
             <div>
               <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">
-                Folder / Series
+                Auto-Assigned Folder
               </label>
-              <select
-                value={folderId}
-                onChange={e => setFolderId(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-300 rounded text-slate-900 bg-white"
-              >
-                {folders.map(f => (
-                  <option key={f.id} value={f.id}>{f.name}</option>
-                ))}
-              </select>
+              {realCustomFolders.length > 0 ? (
+                <select
+                  value={customFolderId}
+                  onChange={e => setCustomFolderId(e.target.value)}
+                  className="w-full px-3 py-2 border border-blue-300 rounded text-[#002FA7] font-semibold bg-blue-50/60"
+                >
+                  <option value="">Auto: {autoFolderMeta.folderName}</option>
+                  {realCustomFolders.map(f => (
+                    <option key={f.id} value={f.id}>
+                      Custom: {f.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <div className="w-full px-3 py-2 border border-blue-200 rounded bg-blue-50/70 text-[#002FA7] font-semibold flex items-center gap-1.5 truncate">
+                  <FolderCheck className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{autoFolderMeta.folderName}</span>
+                </div>
+              )}
             </div>
 
             <div>
@@ -411,6 +555,73 @@ export const CreateExamView: React.FC = () => {
               />
             </div>
           </div>
+
+          {/* Optional: Also Assign to Test Series & Courses */}
+          {(testSeries.length > 0 || courses.length > 0) && (
+            <div className="pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-4">
+              {testSeries.length > 0 && (
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">
+                    Assign to Test Series (Optional)
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {testSeries.map(ts => {
+                      const active = selectedTestSeriesIds.includes(ts.id);
+                      return (
+                        <button
+                          key={ts.id}
+                          type="button"
+                          onClick={() =>
+                            setSelectedTestSeriesIds(prev =>
+                              prev.includes(ts.id) ? prev.filter(id => id !== ts.id) : [...prev, ts.id]
+                            )
+                          }
+                          className={`px-2.5 py-1.5 rounded text-xs font-semibold cursor-pointer transition border ${
+                            active
+                              ? 'bg-[#002FA7] text-white border-[#002FA7]'
+                              : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100'
+                          }`}
+                        >
+                          {active ? '✓ ' : '+ '}{ts.title}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {courses.length > 0 && (
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">
+                    Assign to Courses (Optional)
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {courses.map(crs => {
+                      const active = selectedCourseIds.includes(crs.id);
+                      return (
+                        <button
+                          key={crs.id}
+                          type="button"
+                          onClick={() =>
+                            setSelectedCourseIds(prev =>
+                              prev.includes(crs.id) ? prev.filter(id => id !== crs.id) : [...prev, crs.id]
+                            )
+                          }
+                          className={`px-2.5 py-1.5 rounded text-xs font-semibold cursor-pointer transition border ${
+                            active
+                              ? 'bg-[#002FA7] text-white border-[#002FA7]'
+                              : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100'
+                          }`}
+                        >
+                          {active ? '✓ ' : '+ '}{crs.title}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Step 2: Dedicated Question Selector */}

@@ -57,6 +57,7 @@ import {
   isLocalBackendApiAvailable
 } from '../utils/imageCompress';
 import { loadFromIndexedDb, saveToIndexedDb, clearIndexedDb } from '../utils/localDb';
+import { getAutoFolderMeta, isSystemOrLegacyFolderId } from '../utils/examFolders';
 
 function mergeQuestionRecord(incoming: Question, existing?: Question): Question {
   const incomingImg =
@@ -1765,7 +1766,12 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       safeMessage = String(rawMsg);
     }
     const id = 'toast-' + Math.random().toString(36).substring(2, 9);
-    setToasts(prev => [...prev, { id, message: safeMessage, type }]);
+    setToasts(prev => {
+      if (prev.some(t => t.type === type && t.message === safeMessage)) {
+        return prev;
+      }
+      return [...prev.slice(-3), { id, message: safeMessage, type }];
+    });
     setTimeout(() => {
       setToasts(prev => prev.filter(t => t.id !== id));
     }, 4000);
@@ -2056,8 +2062,23 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       )
     );
 
+    const autoMeta = getAutoFolderMeta({
+      targetClass: eData.targetClass,
+      examCategory: eData.examCategory,
+      title: eData.title,
+      folderName: eData.folderName
+    });
+    const hasExplicitCustomFolder =
+      Boolean(eData.folderId) && !isSystemOrLegacyFolderId(eData.folderId);
+
     const newExam: Exam = {
       ...eData,
+      targetClass: eData.targetClass || autoMeta.classFolder,
+      examCategory: eData.examCategory || autoMeta.examCategory,
+      folderId: hasExplicitCustomFolder ? eData.folderId : autoMeta.folderId,
+      folderName: hasExplicitCustomFolder
+        ? (eData.folderName || autoMeta.folderName)
+        : autoMeta.folderName,
       questions: finalQuestions,
       id: newExamId,
       createdAt: new Date().toISOString().split('T')[0]
@@ -2211,6 +2232,20 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const updated: Exam = { ...e, ...data };
       if (data.status !== undefined && data.isPublic === undefined) {
         updated.isPublic = data.status === 'Live' || data.status === 'Active' || data.status === 'Published';
+      }
+      if (data.targetClass !== undefined || data.examCategory !== undefined) {
+        const autoMeta = getAutoFolderMeta({
+          targetClass: updated.targetClass,
+          examCategory: updated.examCategory,
+          title: updated.title,
+          folderName: updated.folderName
+        });
+        const explicitCustomProvided =
+          data.folderId !== undefined && !isSystemOrLegacyFolderId(data.folderId);
+        if (!explicitCustomProvided && isSystemOrLegacyFolderId(updated.folderId)) {
+          updated.folderId = autoMeta.folderId;
+          updated.folderName = autoMeta.folderName;
+        }
       }
       if (data.sections && (!data.questions || data.questions.length === 0)) {
         const qIds = data.sections.flatMap(s => s.questionIds || []);
