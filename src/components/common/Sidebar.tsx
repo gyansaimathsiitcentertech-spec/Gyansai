@@ -234,8 +234,8 @@ export const Sidebar: React.FC = () => {
               <span className="text-xs font-extrabold text-gray-950 block truncate leading-tight">
                 {settings?.instituteName || 'Gyansai'}
               </span>
-              <span className="text-[9px] font-mono text-[#002FA7] font-bold uppercase tracking-wider block leading-tight">
-                {portalMode === 'admin' ? `Admin · ${currentActiveTab}` : `Student · ${currentActiveTab}`}
+              <span className="text-[8.5px] font-mono text-[#002FA7] font-bold uppercase tracking-[0.1em] block leading-tight truncate">
+                POWERED BY SALAR MEDIA · DEV: ADVAIT PADHYE
               </span>
             </div>
           </div>
@@ -274,12 +274,15 @@ export const Sidebar: React.FC = () => {
                   imgClassName="w-8 h-8 object-contain rounded"
                   fallbackType="grid"
                 />
-                <div>
-                  <div className="text-sm font-extrabold text-gray-950 leading-tight">
+                <div className="min-w-0">
+                  <div className="text-sm font-extrabold text-gray-950 leading-tight truncate">
                     {settings?.instituteName || 'Gyansai Maths'}
                   </div>
-                  <div className="text-[10px] font-mono tracking-wider text-[#002FA7] font-bold uppercase">
-                    {portalMode === 'admin' ? 'ADMIN CONSOLE' : 'STUDENT PORTAL'}
+                  <div className="text-[9px] font-mono tracking-[0.12em] text-[#002FA7] font-bold uppercase leading-tight mt-0.5">
+                    POWERED BY SALAR MEDIA
+                  </div>
+                  <div className="text-[8.5px] font-mono tracking-wider text-slate-500 uppercase leading-tight">
+                    DEV: ADVAIT PADHYE
                   </div>
                 </div>
               </div>
@@ -314,8 +317,11 @@ export const Sidebar: React.FC = () => {
             <div className="text-sm font-bold text-gray-950 leading-tight truncate">
               {settings?.instituteName || 'Gyansai'}
             </div>
-            <div className="text-[10px] font-mono tracking-wider text-gray-500 uppercase leading-none mt-1">
-              {portalMode === 'admin' ? 'ADMIN CONSOLE' : 'STUDENT PORTAL'}
+            <div className="text-[8.5px] font-mono font-bold tracking-[0.1em] text-[#002FA7] uppercase leading-tight mt-1 truncate">
+              POWERED BY SALAR MEDIA
+            </div>
+            <div className="text-[8px] font-mono tracking-wider text-gray-500 uppercase leading-tight mt-0.5 truncate">
+              DEV: ADVAIT PADHYE
             </div>
           </div>
         </div>

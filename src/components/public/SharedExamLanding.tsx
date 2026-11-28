@@ -299,12 +299,12 @@ export const SharedExamLanding: React.FC = () => {
             imgClassName="max-h-9 max-w-9 object-contain rounded-md"
             fallbackType="cap"
           />
-          <div>
-            <span className="text-sm font-extrabold tracking-tight text-[#002FA7] block leading-tight">
-              {settings?.instituteName || 'GYANSAI MATHS IIT CENTER'}
+          <div className="min-w-0">
+            <span className="text-sm font-extrabold tracking-tight text-slate-900 block leading-tight truncate">
+              {settings?.instituteName || 'Gyansai Maths IIT Center'}
             </span>
-            <span className="text-[10px] text-slate-500 font-mono block">
-              Direct Public Examination Access &bull; Computer-Based Test (CBT)
+            <span className="text-[9px] sm:text-[10px] text-[#002FA7] font-mono font-bold tracking-[0.12em] uppercase block mt-0.5 truncate">
+              POWERED BY SALAR MEDIA <span className="text-slate-400">·</span> <span className="text-slate-600">DEV: ADVAIT PADHYE</span>
             </span>
           </div>
         </div>
@@ -729,8 +729,14 @@ export const SharedExamLanding: React.FC = () => {
       </main>
 
       {/* Footer bar */}
-      <footer className="text-center py-4 text-xs text-slate-400 border-t border-slate-200 bg-white">
-        © 2026 {settings?.instituteName || 'Gyansai Maths IIT Center'} &bull; Official Examination Portal
+      <footer className="text-center py-4 px-4 text-xs text-slate-400 border-t border-slate-200 bg-white space-y-1">
+        <div>
+          © 2026 {settings?.instituteName || 'Gyansai Maths IIT Center'} &bull; Official Examination Portal
+        </div>
+        <div className="text-[11px] text-slate-500">
+          Project made by <strong className="font-semibold text-slate-700">Salar Media</strong> &middot; Developer:{' '}
+          <strong className="font-semibold text-slate-700">Advait Padhye</strong>
+        </div>
       </footer>
     </div>
   );

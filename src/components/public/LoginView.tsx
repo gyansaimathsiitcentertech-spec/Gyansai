@@ -92,8 +92,8 @@ export const LoginView: React.FC = () => {
             <div className="font-bold text-sm sm:text-base text-white tracking-tight">
               {settings?.instituteName || 'Gyansai Maths IIT Center'}
             </div>
-            <div className="text-[10px] font-mono tracking-widest text-neutral-400 uppercase">
-              {settings?.storageTag ? `${settings.storageTag} · TEST PORTAL` : 'TEST PORTAL · V2.0'}
+            <div className="text-[10px] font-mono font-bold tracking-[0.14em] text-blue-400 uppercase mt-0.5">
+              POWERED BY SALAR MEDIA <span className="text-neutral-500">·</span> <span className="text-neutral-300">DEV: ADVAIT PADHYE</span>
             </div>
           </div>
         </div>
@@ -111,9 +111,13 @@ export const LoginView: React.FC = () => {
           </p>
         </div>
 
-        {/* Bottom-left: Copyright */}
-        <div className="relative z-10 text-xs font-mono text-neutral-500 hidden sm:block">
-          © 2026 Gyansai · All rights reserved
+        {/* Bottom-left: Copyright & Credits */}
+        <div className="relative z-10 text-xs font-mono text-neutral-500 hidden sm:block space-y-1">
+          <div>© 2026 Gyansai · All rights reserved</div>
+          <div className="text-neutral-400">
+            Project made by <span className="text-neutral-200 font-semibold">Salar Media</span> · Developer:{' '}
+            <span className="text-neutral-200 font-semibold">Advait Padhye</span>
+          </div>
         </div>
       </div>
 

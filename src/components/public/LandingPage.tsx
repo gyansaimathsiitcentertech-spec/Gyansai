@@ -86,12 +86,12 @@ export const LandingPage: React.FC = () => {
               imgClassName="max-h-9 max-w-9 sm:max-h-11 sm:max-w-11 object-contain rounded"
               fallbackType="emblem"
             />
-            <div className="truncate">
+            <div className="min-w-0">
               <div className="font-bold text-sm sm:text-base text-gray-900 tracking-tight leading-none truncate">
                 {settings?.instituteName || 'Gyansai Maths IIT Center'}
               </div>
-              <div className="text-[9px] sm:text-[10px] text-gray-500 font-mono tracking-[0.2em] sm:tracking-[0.25em] uppercase mt-1 leading-none">
-                {settings?.storageTag || 'STORAGE'}
+              <div className="text-[9px] sm:text-[10px] text-[#002FA7] font-mono font-bold tracking-[0.12em] sm:tracking-[0.15em] uppercase mt-1 leading-none truncate">
+                POWERED BY SALAR MEDIA <span className="text-slate-400">·</span> <span className="text-slate-600">DEV: ADVAIT PADHYE</span>
               </div>
             </div>
           </div>
@@ -559,15 +559,20 @@ export const LandingPage: React.FC = () => {
           <div className="grid grid-cols-1 md:grid-cols-3 gap-12 pb-16 border-b border-gray-200">
             {/* Col 1: Institute Info */}
             <div className="space-y-4">
-              <div className="flex items-center space-x-2">
+              <div className="flex items-center space-x-2.5">
                 <InstituteLogo
-                  className="w-8 h-8"
+                  className="w-8 h-8 shrink-0"
                   imgClassName="max-h-8 max-w-8 object-contain rounded"
                   fallbackType="book"
                 />
-                <span className="font-bold text-base text-gray-900">
-                  {settings?.instituteName || 'Gyansai Maths IIT Center'}
-                </span>
+                <div>
+                  <span className="font-bold text-base text-gray-900 block leading-tight">
+                    {settings?.instituteName || 'Gyansai Maths IIT Center'}
+                  </span>
+                  <span className="text-[9px] font-mono font-bold tracking-[0.14em] text-[#002FA7] uppercase block mt-0.5">
+                    POWERED BY SALAR MEDIA · DEV: ADVAIT PADHYE
+                  </span>
+                </div>
               </div>
               <p className="text-xs text-gray-500 font-mono">
                 {settings?.tagline || 'TEST tagline 1781422274'}
@@ -626,8 +631,14 @@ export const LandingPage: React.FC = () => {
             <div>
               © 2026 {settings?.instituteName || 'Gyansai Maths IIT Center'} — All rights reserved.
             </div>
-            <div className="font-mono text-gray-400">
-              Built for India's toughest entrance exams.
+            <div className="text-xs text-gray-500 flex flex-wrap items-center justify-center gap-x-2 gap-y-1">
+              <span>
+                Project made by <strong className="font-semibold text-gray-800">Salar Media</strong>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Developer: <strong className="font-semibold text-gray-800">Advait Padhye</strong>
+              </span>
             </div>
           </div>
         </div>

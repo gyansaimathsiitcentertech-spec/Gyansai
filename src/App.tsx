@@ -309,10 +309,17 @@ const PortalMainContent: React.FC = () => {
     <div className="min-h-screen bg-white flex flex-col md:flex-row overflow-x-hidden font-sans">
       <Sidebar />
 
-      <main className="flex-1 overflow-y-auto bg-white p-3.5 sm:p-6 lg:p-8 w-full max-w-full">
-        <div className="max-w-7xl mx-auto">
+      <main className="flex-1 overflow-y-auto bg-white p-3.5 sm:p-6 lg:p-8 w-full max-w-full flex flex-col">
+        <div className="max-w-7xl mx-auto w-full flex-1">
           {portalMode === 'admin' ? renderAdminView() : renderStudentView()}
         </div>
+        <footer className="max-w-7xl mx-auto w-full mt-10 pt-4 border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-2 text-[11px] text-slate-400">
+          <span>© 2026 Gyansai Maths IIT Center</span>
+          <span>
+            Project made by <strong className="font-semibold text-slate-600">Salar Media</strong> · Developer:{' '}
+            <strong className="font-semibold text-slate-600">Advait Padhye</strong>
+          </span>
+        </footer>
       </main>
 
       {/* Global Modals */}
