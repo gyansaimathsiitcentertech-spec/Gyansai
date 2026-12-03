@@ -162,10 +162,10 @@ const ExamQuestionImage: React.FC<ExamQuestionImageProps> = ({
   }
 
   return (
-    <div className="py-2 w-full">
-      <div className="relative inline-block max-w-full border-2 border-slate-200 rounded-lg p-2 bg-white shadow-2xs group">
+    <div className="py-1.5 w-full">
+      <div className="relative block w-full border border-slate-200 rounded-lg p-2 sm:p-3.5 bg-white shadow-2xs group">
         {status === 'loading' && (
-          <div className="min-w-[220px] min-h-[120px] flex items-center justify-center bg-slate-50 rounded text-xs text-slate-500 font-medium px-4 py-6">
+          <div className="w-full min-h-[160px] flex items-center justify-center bg-slate-50 rounded text-xs text-slate-500 font-medium px-4 py-6">
             <span className="w-4 h-4 border-2 border-[#002FA7] border-t-transparent rounded-full animate-spin mr-2" />
             <span>Loading original question image...</span>
           </div>
@@ -177,20 +177,22 @@ const ExamQuestionImage: React.FC<ExamQuestionImageProps> = ({
           onClick={() => onZoom(effectiveSrc)}
           onLoad={() => setStatus('loaded')}
           onError={handleImageError}
-          className={`${status === 'loading' ? 'opacity-0 absolute inset-0 max-h-full max-w-full w-auto h-auto pointer-events-none' : 'block opacity-100 w-auto h-auto max-w-full'} ${
-            compact ? 'max-h-[45vh]' : 'max-h-[65vh] sm:max-h-[74vh]'
+          className={`${status === 'loading' ? 'opacity-0 absolute inset-0 w-full h-auto max-h-full pointer-events-none' : 'block opacity-100 w-full h-auto max-w-full'} ${
+            compact ? 'max-h-[55vh]' : 'max-h-[68vh] sm:max-h-[78vh]'
           } object-contain mx-auto rounded cursor-zoom-in transition`}
           title="Click to zoom / view full-screen"
         />
         {status === 'loaded' && (
-          <button
-            type="button"
-            onClick={() => onZoom(effectiveSrc)}
-            className="mt-1.5 text-[11px] font-semibold text-blue-700 hover:text-blue-900 flex items-center space-x-1.5 cursor-pointer"
-          >
-            <Maximize2 className="w-3 h-3" />
-            <span>Click image to zoom / full-screen</span>
-          </button>
+          <div className="mt-2 pt-1.5 border-t border-slate-100 flex items-center justify-end">
+            <button
+              type="button"
+              onClick={() => onZoom(effectiveSrc)}
+              className="text-[11px] font-semibold text-blue-700 hover:text-blue-900 inline-flex items-center space-x-1.5 cursor-pointer"
+            >
+              <Maximize2 className="w-3 h-3" />
+              <span>Zoom / Full-Screen</span>
+            </button>
+          </div>
         )}
       </div>
     </div>
@@ -920,7 +922,7 @@ export const OnlineExamInterface: React.FC = () => {
     const resolvedImgSrc = getQuestionImageSrc(q);
     const meaningfulQText = getMeaningfulQuestionText(q);
     const imageHtml = resolvedImgSrc
-      ? `<img src="${resolvedImgSrc}" alt="Question ${idx + 1} Original Image" class="q-img" style="max-height:420px;width:auto;max-width:100%;object-fit:contain;" />`
+      ? `<img src="${resolvedImgSrc}" alt="Question ${idx + 1} Original Image" class="q-img" style="width:100%;height:auto;max-height:520px;object-fit:contain;" />`
       : '';
 
     const formulaHtml = q.formulaNote
@@ -1521,7 +1523,7 @@ export const OnlineExamInterface: React.FC = () => {
                   src={enlargedImageUrl}
                   alt="Full-screen original question"
                   style={{ transform: `scale(${imageZoomScale})`, transformOrigin: 'center center' }}
-                  className="max-h-[76vh] w-auto max-w-full rounded border border-slate-300 bg-white p-1.5 object-contain shadow transition-transform duration-150"
+                  className="w-full max-w-4xl h-auto max-h-[80vh] rounded border border-slate-300 bg-white p-2 object-contain shadow transition-transform duration-150"
                 />
               </div>
               <div className="px-5 py-2.5 bg-white border-t border-slate-200 flex items-center justify-between">
@@ -2187,7 +2189,7 @@ export const OnlineExamInterface: React.FC = () => {
                 src={enlargedImageUrl}
                 alt="Full-screen original question"
                 style={{ transform: `scale(${imageZoomScale})`, transformOrigin: 'center center' }}
-                className="max-h-[76vh] w-auto max-w-full rounded border border-slate-300 bg-white p-1.5 object-contain shadow transition-transform duration-150"
+                className="w-full max-w-4xl h-auto max-h-[80vh] rounded border border-slate-300 bg-white p-2 object-contain shadow transition-transform duration-150"
               />
             </div>
             <div className="px-5 py-2.5 bg-white border-t border-slate-200 flex items-center justify-between">

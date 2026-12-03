@@ -73,14 +73,6 @@ export const InstituteSettingsView: React.FC = () => {
   const [revokingDevices, setRevokingDevices] = useState(false);
   const [connectingGoogle, setConnectingGoogle] = useState(false);
 
-  // One-Time Cloud Sync & Device Pairing UI state
-  const [claimPasscodeInput, setClaimPasscodeInput] = useState('');
-  const [claimingPasscode, setClaimingPasscode] = useState(false);
-  const [generatingLink, setGeneratingLink] = useState(false);
-  const [deviceLinkInfo, setDeviceLinkInfo] = useState<{ url: string; expiresAt?: string } | null>(null);
-  const [revokingDevices, setRevokingDevices] = useState(false);
-  const [connectingGoogle, setConnectingGoogle] = useState(false);
-
   // Keep form fields synchronized whenever settings hydrate from Cloud Firestore or another tab
   useEffect(() => {
     setInstituteName(settings.instituteName || 'Gyansai Maths IIT Center');

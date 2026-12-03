@@ -428,11 +428,6 @@ async function executeExamAndQuestionsSync(
   }
   const uid = auth.currentUser.uid;
 
-  if (!isFirebaseGoogleAdminSignedIn() || !auth.currentUser) {
-    return { examId, syncedCount: 0, totalCount: resolvedQuestions.length, failedCount: 0 };
-  }
-  const uid = auth.currentUser.uid;
-
   try {
     const examRef = doc(db, 'exams', examId);
     const existingSnap = await getDoc(examRef).catch(() => null);
@@ -1419,7 +1414,6 @@ export async function fetchAdminCloudState(): Promise<{
   if (await isSupabaseCloudEnabled()) {
     return await supabaseFetchAdminState();
   }
-  if (!isFirebaseGoogleAdminSignedIn()) return null;
   if (!isFirebaseGoogleAdminSignedIn()) return null;
 
   try {
