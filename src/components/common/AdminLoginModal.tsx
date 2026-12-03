@@ -26,7 +26,7 @@ export const AdminLoginModal: React.FC = () => {
 
   if (!adminLoginModalOpen) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
 
@@ -36,13 +36,16 @@ export const AdminLoginModal: React.FC = () => {
     }
 
     setIsLoading(true);
-    const result = loginAdmin(password.trim());
-    setIsLoading(false);
-    if (!result.success) {
-      setErrorMsg(result.error || 'Incorrect admin password.');
-    } else {
-      setPassword('');
-      setErrorMsg('');
+    try {
+      const result = await loginAdmin(password.trim());
+      if (!result.success) {
+        setErrorMsg(result.error || 'Incorrect admin password.');
+      } else {
+        setPassword('');
+        setErrorMsg('');
+      }
+    } finally {
+      setIsLoading(false);
     }
   };
 
@@ -92,7 +95,7 @@ export const AdminLoginModal: React.FC = () => {
           </div>
 
           <p className="text-xs text-slate-300 mt-2.5 leading-relaxed">
-            Sign in with Google Cloud Sync or enter the administrator password to access {settings?.instituteName || 'Gyansai Maths IIT Center'}.
+            Unlock once with your Admin Password or Google — Cloud Sync stays connected on this device automatically for 30 days.
           </p>
         </div>
 

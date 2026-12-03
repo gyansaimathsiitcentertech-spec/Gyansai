@@ -15,6 +15,31 @@ let cachedSupabaseEnabled: boolean | null = null;
 let cachedFalseUntil = 0;
 let healthCheckInFlight: Promise<boolean> | null = null;
 
+// Held strictly in JS memory (never localStorage/sessionStorage); paired with server HttpOnly cookie for persistence
+let inMemoryCloudSessionToken: string | null = null;
+let inMemoryCloudSessionEmail: string | null = null;
+let hasHttpOnlyCloudSession = false;
+
+export function isCloudSessionActive(): boolean {
+  return Boolean(inMemoryCloudSessionToken || hasHttpOnlyCloudSession);
+}
+
+export function getCloudSessionEmail(): string | null {
+  return inMemoryCloudSessionEmail;
+}
+
+export function setInMemoryCloudSession(token: string | null, email: string | null, cookieActive = true): void {
+  inMemoryCloudSessionToken = token;
+  inMemoryCloudSessionEmail = email;
+  hasHttpOnlyCloudSession = Boolean(cookieActive && (token || email));
+}
+
+export function clearInMemoryCloudSession(): void {
+  inMemoryCloudSessionToken = null;
+  inMemoryCloudSessionEmail = null;
+  hasHttpOnlyCloudSession = false;
+}
+
 function isVercelHosted(): boolean {
   if (typeof window === 'undefined') return false;
   return (window.location.hostname || '').toLowerCase().endsWith('.vercel.app');
@@ -37,6 +62,7 @@ export async function isSupabaseCloudEnabled(): Promise<boolean> {
       try {
         const res = await fetch('/api/cloud-sync?action=health&fast=1', {
           method: 'GET',
+          credentials: 'include',
           headers: { Accept: 'application/json' },
           ...(controller ? { signal: controller.signal } : {})
         });
@@ -97,15 +123,20 @@ export async function isSupabaseCloudEnabled(): Promise<boolean> {
 async function getAdminAuthHeaders(): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    Accept: 'application/json'
+    Accept: 'application/json',
+    'X-Requested-With': 'XMLHttpRequest'
   };
+  if (inMemoryCloudSessionToken) {
+    headers.Authorization = `Bearer ${inMemoryCloudSessionToken}`;
+    return headers;
+  }
   const user = auth.currentUser;
   if (user) {
     try {
       const token = await user.getIdToken();
       if (token) headers.Authorization = `Bearer ${token}`;
     } catch {
-      // handled by server auth check
+      // handled by server auth check or HttpOnly cookie
     }
   }
   return headers;
@@ -160,10 +191,278 @@ async function parseApiJson(res: Response): Promise<any> {
   }
 }
 
+export interface CloudSessionStatus {
+  authenticated: boolean;
+  email?: string;
+  authMethod?: 'google' | 'session';
+  passwordConfigured: boolean;
+  needsPasswordClaim: boolean;
+  tableReady: boolean;
+}
+
+export async function supabaseCheckSessionStatus(): Promise<CloudSessionStatus | null> {
+  if (!(await isSupabaseCloudEnabled())) return null;
+  try {
+    const headers = await getAdminAuthHeaders();
+    const res = await fetch('/api/cloud-sync?action=session-status', {
+      method: 'GET',
+      credentials: 'include',
+      headers
+    });
+    if (!res.ok) return null;
+    const json = await parseApiJson(res);
+    if (!json || !json.success) return null;
+    if (json.authenticated) {
+      setInMemoryCloudSession(
+        typeof json.token === 'string' ? json.token : inMemoryCloudSessionToken,
+        typeof json.email === 'string' ? json.email : inMemoryCloudSessionEmail,
+        true
+      );
+    }
+    return {
+      authenticated: Boolean(json.authenticated),
+      email: typeof json.email === 'string' ? json.email : undefined,
+      authMethod: json.authMethod === 'google' || json.authMethod === 'session' ? json.authMethod : undefined,
+      passwordConfigured: Boolean(json.passwordConfigured),
+      needsPasswordClaim: Boolean(json.needsPasswordClaim),
+      tableReady: Boolean(json.tableReady)
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function supabaseAdminPasswordLogin(password: string): Promise<{
+  success: boolean;
+  email?: string;
+  needsSetup?: boolean;
+  tableReady?: boolean;
+  error?: string;
+}> {
+  if (!(await isSupabaseCloudEnabled())) {
+    return { success: false, error: 'Cloud backend not configured.' };
+  }
+  const res = await fetch('/api/cloud-sync', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'X-Requested-With': 'XMLHttpRequest'
+    },
+    body: JSON.stringify({ action: 'admin-password-login', password })
+  });
+  const json = await parseApiJson(res);
+  if (res.ok && json.success) {
+    setInMemoryCloudSession(json.token || null, json.email || null, true);
+    return { success: true, email: json.email };
+  }
+  return {
+    success: false,
+    needsSetup: Boolean(json.needsSetup),
+    tableReady: Boolean(json.tableReady),
+    error: extractErrorText(json.error, 'Cloud password verification failed.')
+  };
+}
+
+export async function supabaseClaimAdminPasscode(password: string): Promise<{
+  success: boolean;
+  email?: string;
+  error?: string;
+}> {
+  if (!(await isSupabaseCloudEnabled())) {
+    return { success: false, error: 'Cloud backend not configured.' };
+  }
+  const res = await fetch('/api/cloud-sync', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'X-Requested-With': 'XMLHttpRequest'
+    },
+    body: JSON.stringify({ action: 'claim-admin-passcode', password })
+  });
+  const json = await parseApiJson(res);
+  if (res.ok && json.success) {
+    setInMemoryCloudSession(json.token || null, json.email || null, true);
+    return { success: true, email: json.email };
+  }
+  return {
+    success: false,
+    error: extractErrorText(json.error, 'Unable to claim Cloud Sync passcode.')
+  };
+}
+
+export async function supabaseExchangeGoogleSession(): Promise<boolean> {
+  if (!(await isSupabaseCloudEnabled())) return false;
+  try {
+    const headers = await getAdminAuthHeaders();
+    const res = await fetch('/api/cloud-sync', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({ action: 'exchange-google-session' })
+    });
+    const json = await parseApiJson(res);
+    if (res.ok && json.success) {
+      setInMemoryCloudSession(json.token || null, json.email || null, true);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export async function supabaseMintDeviceLink(ttlHours = 24): Promise<{
+  success: boolean;
+  pairToken?: string;
+  expiresAt?: string;
+  error?: string;
+}> {
+  if (!(await isSupabaseCloudEnabled())) {
+    return { success: false, error: 'Cloud backend not active on this host.' };
+  }
+  const headers = await getAdminAuthHeaders();
+  const res = await fetch('/api/cloud-sync', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({ action: 'mint-device-link', ttlHours })
+  });
+  const json = await parseApiJson(res);
+  if (res.ok && json.success && json.pairToken) {
+    return { success: true, pairToken: json.pairToken, expiresAt: json.expiresAt };
+  }
+  return {
+    success: false,
+    error: extractErrorText(json.error, 'Failed to generate device sync link.')
+  };
+}
+
+export async function supabaseRedeemDeviceLink(pairToken: string): Promise<{
+  success: boolean;
+  email?: string;
+  error?: string;
+}> {
+  if (!(await isSupabaseCloudEnabled())) {
+    return { success: false, error: 'Cloud backend not active on this host.' };
+  }
+  const res = await fetch('/api/cloud-sync', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'X-Requested-With': 'XMLHttpRequest'
+    },
+    body: JSON.stringify({ action: 'redeem-device-link', pairToken })
+  });
+  const json = await parseApiJson(res);
+  if (res.ok && json.success) {
+    setInMemoryCloudSession(json.token || null, json.email || null, true);
+    return { success: true, email: json.email };
+  }
+  return {
+    success: false,
+    error: extractErrorText(json.error, 'Device sync link is invalid or expired.')
+  };
+}
+
+export async function supabaseUpdateAdminPasscode(password: string): Promise<{
+  success: boolean;
+  persistedInCloud?: boolean;
+  note?: string;
+  error?: string;
+}> {
+  if (!(await isSupabaseCloudEnabled())) return { success: false };
+  const headers = await getAdminAuthHeaders();
+  const res = await fetch('/api/cloud-sync', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({ action: 'update-admin-passcode', password })
+  });
+  const json = await parseApiJson(res);
+  if (res.ok && json.success) {
+    return { success: true, persistedInCloud: Boolean(json.persistedInCloud), note: json.note };
+  }
+  return { success: false, error: extractErrorText(json.error, 'Failed to update Cloud Sync passcode.') };
+}
+
+export async function supabaseRevokeAllDevices(): Promise<{
+  success: boolean;
+  revokedAcrossDevices?: boolean;
+  error?: string;
+}> {
+  if (!(await isSupabaseCloudEnabled())) return { success: false, error: 'Cloud backend not active.' };
+  const headers = await getAdminAuthHeaders();
+  const res = await fetch('/api/cloud-sync', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({ action: 'revoke-device-sessions' })
+  });
+  const json = await parseApiJson(res);
+  if (res.ok && json.success) {
+    if (json.token) {
+      setInMemoryCloudSession(json.token, inMemoryCloudSessionEmail, true);
+    }
+    return { success: true, revokedAcrossDevices: Boolean(json.revokedAcrossDevices) };
+  }
+  return { success: false, error: extractErrorText(json.error, 'Failed to revoke devices.') };
+}
+
+export async function supabaseAdminLogout(): Promise<void> {
+  clearInMemoryCloudSession();
+  try {
+    await fetch('/api/cloud-sync', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-Requested-With': 'XMLHttpRequest'
+      },
+      body: JSON.stringify({ action: 'admin-logout' })
+    });
+  } catch {
+    // ignore network errors on logout
+  }
+}
+
+export async function supabaseSyncPortalConfig(key: string, payload: unknown): Promise<void> {
+  if (!(await isSupabaseCloudEnabled())) return;
+  const headers = await getAdminAuthHeaders();
+  await fetch('/api/cloud-sync', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({ action: 'sync-portal-config', key, payload })
+  }).catch(() => {});
+}
+
+export async function supabaseFetchPublicPortalConfig(): Promise<Record<string, any> | null> {
+  if (!(await isSupabaseCloudEnabled())) return null;
+  try {
+    const res = await fetch('/api/cloud-sync?action=public-portal', {
+      method: 'GET',
+      headers: { Accept: 'application/json' }
+    });
+    if (!res.ok) return null;
+    const json = await parseApiJson(res);
+    return json && json.success && json.data && typeof json.data === 'object' ? json.data : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function supabaseSyncFolder(folder: ExamFolder): Promise<void> {
   const headers = await getAdminAuthHeaders();
   const res = await fetch('/api/cloud-sync', {
     method: 'POST',
+    credentials: 'include',
     headers,
     body: JSON.stringify({ action: 'sync-folder', folder })
   });
@@ -177,6 +476,7 @@ export async function supabaseDeleteFolder(folderId: string): Promise<void> {
   const headers = await getAdminAuthHeaders();
   const res = await fetch('/api/cloud-sync', {
     method: 'POST',
+    credentials: 'include',
     headers,
     body: JSON.stringify({ action: 'delete-folder', folderId })
   });
@@ -219,6 +519,7 @@ export async function supabaseSyncExamAndQuestions(
 
   const examRes = await fetch('/api/cloud-sync', {
     method: 'POST',
+    credentials: 'include',
     headers,
     body: JSON.stringify({
       action: 'sync-exam',
@@ -305,6 +606,7 @@ export async function supabaseSyncExamAndQuestions(
   ): Promise<{ synced: number; failed: number; urls: Record<string, string> }> => {
     const res = await fetch('/api/cloud-sync', {
       method: 'POST',
+      credentials: 'include',
       headers,
       body: JSON.stringify({
         action: 'sync-question-batch',
@@ -381,6 +683,7 @@ export async function supabaseDeleteExam(examId: string): Promise<void> {
   const headers = await getAdminAuthHeaders();
   const res = await fetch('/api/cloud-sync', {
     method: 'POST',
+    credentials: 'include',
     headers,
     body: JSON.stringify({ action: 'delete-exam', examId })
   });
@@ -391,10 +694,12 @@ export async function supabaseDeleteExam(examId: string): Promise<void> {
 }
 
 export async function supabaseFetchExam(examCodeOrId: string): Promise<Exam | null> {
-  const headers = auth.currentUser ? await getAdminAuthHeaders() : { Accept: 'application/json' };
+  const headers = (auth.currentUser || isCloudSessionActive())
+    ? await getAdminAuthHeaders()
+    : { Accept: 'application/json' };
   const res = await fetch(
     `/api/cloud-sync?action=exam&code=${encodeURIComponent(examCodeOrId.trim())}`,
-    { method: 'GET', headers }
+    { method: 'GET', credentials: 'include', headers }
   );
   if (!res.ok) return null;
   const json = await parseApiJson(res);
@@ -448,6 +753,7 @@ export async function supabaseDeleteAttempt(attemptId: string): Promise<void> {
   const headers = await getAdminAuthHeaders();
   const res = await fetch('/api/cloud-sync', {
     method: 'POST',
+    credentials: 'include',
     headers,
     body: JSON.stringify({ action: 'delete-attempt', attemptId })
   });
@@ -463,12 +769,14 @@ export async function supabaseFetchAdminState(): Promise<{
   questions: Question[];
   registrations: User[];
   attempts: ExamAttempt[];
+  settings?: Record<string, any>;
   catalog: Record<string, any[]>;
   workspace: Record<string, { items?: any[]; securityConfig?: Record<string, any> }>;
 } | null> {
   const headers = await getAdminAuthHeaders();
   const res = await fetch('/api/cloud-sync?action=admin-state', {
     method: 'GET',
+    credentials: 'include',
     headers
   });
   if (!res.ok) return null;
@@ -480,7 +788,8 @@ export async function supabaseFetchAdminState(): Promise<{
     questions: Array.isArray(json.data.questions) ? json.data.questions : [],
     registrations: Array.isArray(json.data.registrations) ? json.data.registrations : [],
     attempts: Array.isArray(json.data.attempts) ? json.data.attempts : [],
-    catalog: {},
+    settings: json.data.settings && typeof json.data.settings === 'object' ? json.data.settings : undefined,
+    catalog: json.data.catalog && typeof json.data.catalog === 'object' ? json.data.catalog : {},
     workspace: {}
   };
 }

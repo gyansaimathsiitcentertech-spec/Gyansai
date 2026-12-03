@@ -1,9 +1,32 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { usePortal } from '../../context/PortalContext';
-import { Save, Upload, Trash2, Image as ImageIcon, Lock, KeyRound, Eye, EyeOff, ShieldCheck } from 'lucide-react';
+import {
+  Save,
+  Upload,
+  Trash2,
+  Eye,
+  EyeOff,
+  ShieldCheck,
+  Cloud,
+  Link2,
+  Copy,
+  LogOut,
+  CheckCircle2
+} from 'lucide-react';
+import { copyTextToClipboard } from '../../utils/examShare';
 
 export const InstituteSettingsView: React.FC = () => {
-  const { settings, updateSettings, showToast, firebaseAdminEmail } = usePortal();
+  const {
+    settings,
+    updateSettings,
+    showToast,
+    firebaseAdminEmail,
+    cloudSessionMeta,
+    signInAdminWithGoogle,
+    generateDeviceSyncLink,
+    claimCloudPasscode,
+    revokeOtherDevices
+  } = usePortal();
 
   // State matching Screenshots 477, 478, 479 initialized with settings
   const [instituteName, setInstituteName] = useState(settings.instituteName || 'Gyansai Maths IIT Center');
@@ -41,6 +64,14 @@ export const InstituteSettingsView: React.FC = () => {
   const [googleAnalyticsId, setGoogleAnalyticsId] = useState(settings.googleAnalyticsId || 'G-XXXXXXXX');
   const [adminPassword, setAdminPassword] = useState(settings.adminPassword || 'admin123');
   const [showAdminPassword, setShowAdminPassword] = useState(false);
+
+  // One-Time Cloud Sync & Device Pairing UI state
+  const [claimPasscodeInput, setClaimPasscodeInput] = useState('');
+  const [claimingPasscode, setClaimingPasscode] = useState(false);
+  const [generatingLink, setGeneratingLink] = useState(false);
+  const [deviceLinkInfo, setDeviceLinkInfo] = useState<{ url: string; expiresAt?: string } | null>(null);
+  const [revokingDevices, setRevokingDevices] = useState(false);
+  const [connectingGoogle, setConnectingGoogle] = useState(false);
 
   // Keep form fields synchronized whenever settings hydrate from Cloud Firestore or another tab
   useEffect(() => {
@@ -186,7 +217,7 @@ export const InstituteSettingsView: React.FC = () => {
             All fields are editable — changes sync to public pages, student portal, and certificates in real-time.
             {!firebaseAdminEmail && (
               <span className="ml-1.5 text-amber-700 font-medium">
-                (Connect Google Cloud Sync in the sidebar to publish edits across all devices.)
+                (Connect Cloud Sync once below or in the sidebar to sync edits across all devices automatically.)
               </span>
             )}
           </p>
@@ -740,9 +771,189 @@ export const InstituteSettingsView: React.FC = () => {
               </button>
             </div>
             <p className="text-[10px] text-emerald-600 font-medium mt-1">
-              ✓ Password authentication is strictly enforced on all admin routes & tabs.
+              ✓ Saving updates both the Admin Console password and your zero-Google-login Cloud Sync passcode.
             </p>
           </div>
+        </div>
+
+        {/* One-Time Cloud Sync & Multi-Device Access */}
+        <div className="mt-4 pt-4 border-t border-gray-200 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center space-x-2">
+              <Cloud className="w-4 h-4 text-[#002FA7]" />
+              <div>
+                <h3 className="text-xs font-bold text-gray-900">
+                  One-Time Cloud Sync &amp; Multi-Device Access
+                </h3>
+                <p className="text-[11px] text-gray-500">
+                  Connect once — this device stays synced automatically for 30 days. Students never need to sign in.
+                </p>
+              </div>
+            </div>
+            {firebaseAdminEmail ? (
+              <span className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-semibold self-start sm:self-auto">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Auto-Sync Active</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-semibold self-start sm:self-auto">
+                <span>Not Connected Yet</span>
+              </span>
+            )}
+          </div>
+
+          {/* First-Run One-Time Passcode Claim (if no server passcode is configured yet) */}
+          {cloudSessionMeta.needsPasswordClaim && !firebaseAdminEmail && (
+            <div className="p-3.5 rounded bg-blue-50/70 border border-blue-200 space-y-2.5">
+              <div className="text-xs font-bold text-slate-900">
+                Set One-Time Cloud Sync Passcode (No Google Login Needed)
+              </div>
+              <p className="text-[11px] text-slate-600">
+                Set a passcode (minimum 6 characters) once so you can unlock Cloud Sync on any laptop, PC, or mobile using only this passcode.
+              </p>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="password"
+                  placeholder="Enter new Cloud Sync passcode (min 6 chars)"
+                  value={claimPasscodeInput}
+                  onChange={e => setClaimPasscodeInput(e.target.value)}
+                  className="flex-1 px-3 py-2 bg-white border border-gray-300 rounded text-xs text-gray-900 focus:outline-none focus:border-[#002FA7]"
+                />
+                <button
+                  type="button"
+                  disabled={claimingPasscode}
+                  onClick={async () => {
+                    if (claimPasscodeInput.trim().length < 6) {
+                      showToast('Passcode must be at least 6 characters.', 'error');
+                      return;
+                    }
+                    setClaimingPasscode(true);
+                    try {
+                      const res = await claimCloudPasscode(claimPasscodeInput.trim());
+                      if (res.success) {
+                        setAdminPassword(claimPasscodeInput.trim());
+                        setClaimPasscodeInput('');
+                      } else if (res.error) {
+                        showToast(res.error, 'error');
+                      }
+                    } finally {
+                      setClaimingPasscode(false);
+                    }
+                  }}
+                  className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 text-white font-semibold text-xs rounded cursor-pointer transition disabled:opacity-60 whitespace-nowrap"
+                >
+                  {claimingPasscode ? 'Activating...' : 'Activate One-Time Sync'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Connected Device Controls: 1-Click Device Sync Link + Sign Out Other Devices */}
+          {firebaseAdminEmail ? (
+            <div className="p-3.5 rounded bg-slate-50 border border-slate-200 space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={generatingLink}
+                  onClick={async () => {
+                    setGeneratingLink(true);
+                    try {
+                      const res = await generateDeviceSyncLink(24);
+                      if (res.success && res.url) {
+                        setDeviceLinkInfo({ url: res.url, expiresAt: res.expiresAt });
+                        await copyTextToClipboard(res.url);
+                        showToast('1-Click Device Sync Link copied! Open it on any other device to sync with zero login.');
+                      } else {
+                        showToast(res.error || 'Could not generate Device Sync Link.', 'error');
+                      }
+                    } finally {
+                      setGeneratingLink(false);
+                    }
+                  }}
+                  className="px-3.5 py-2 bg-[#002FA7] hover:bg-blue-800 text-white font-semibold text-xs rounded flex items-center space-x-1.5 cursor-pointer transition disabled:opacity-60"
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  <span>{generatingLink ? 'Creating Link...' : 'Copy 1-Click Device Sync Link (24h)'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={revokingDevices}
+                  onClick={async () => {
+                    setRevokingDevices(true);
+                    try {
+                      const res = await revokeOtherDevices();
+                      if (!res.success && res.error) {
+                        showToast(res.error, 'error');
+                      } else {
+                        setDeviceLinkInfo(null);
+                      }
+                    } finally {
+                      setRevokingDevices(false);
+                    }
+                  }}
+                  className="px-3.5 py-2 bg-white hover:bg-red-50 border border-gray-300 hover:border-red-300 text-gray-700 hover:text-red-700 font-semibold text-xs rounded flex items-center space-x-1.5 cursor-pointer transition disabled:opacity-60"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>{revokingDevices ? 'Signing Out...' : 'Sign Out Other Devices'}</span>
+                </button>
+              </div>
+
+              {deviceLinkInfo && (
+                <div className="p-2.5 bg-white border border-blue-200 rounded space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-slate-800">
+                      Private Device Sync Link (valid 24 hours · do not share with students)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await copyTextToClipboard(deviceLinkInfo.url);
+                        showToast('Device Sync Link copied.');
+                      }}
+                      className="text-[11px] font-semibold text-[#002FA7] hover:underline flex items-center space-x-1 cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>Copy</span>
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    readOnly
+                    value={deviceLinkInfo.url}
+                    onFocus={e => e.currentTarget.select()}
+                    className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded text-[11px] font-mono text-slate-700"
+                  />
+                </div>
+              )}
+
+              <p className="text-[11px] text-slate-500">
+                Send the 1-Click Device Sync Link to your own WhatsApp/phone or second laptop. Opening it connects Cloud Sync automatically for 30 days with no Google sign-in.
+              </p>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={connectingGoogle}
+                onClick={async () => {
+                  setConnectingGoogle(true);
+                  try {
+                    const res = await signInAdminWithGoogle();
+                    if (!res.success && res.error) showToast(res.error, 'error');
+                  } finally {
+                    setConnectingGoogle(false);
+                  }
+                }}
+                className="px-3.5 py-2 bg-white hover:bg-slate-50 border border-gray-300 text-slate-800 font-semibold text-xs rounded cursor-pointer transition disabled:opacity-60"
+              >
+                {connectingGoogle ? 'Connecting...' : 'Connect Once with Google'}
+              </button>
+              <span className="text-[11px] text-gray-500">
+                Or lock &amp; unlock with your Admin Password to activate persistent 30-day Cloud Sync without Google.
+              </span>
+            </div>
+          )}
         </div>
       </div>
 

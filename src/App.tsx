@@ -53,16 +53,22 @@ const AdminAccessGate: React.FC = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [googleLoading, setGoogleLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
 
-  const handleUnlock = (e: React.FormEvent) => {
+  const handleUnlock = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!password.trim()) {
       setErrorMsg('Please enter administrator password.');
       return;
     }
-    const res = loginAdmin(password.trim());
-    if (!res.success) {
-      setErrorMsg(res.error || 'Incorrect admin password.');
+    setSubmitting(true);
+    try {
+      const res = await loginAdmin(password.trim());
+      if (!res.success) {
+        setErrorMsg(res.error || 'Incorrect admin password.');
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -92,7 +98,7 @@ const AdminAccessGate: React.FC = () => {
         </div>
         <h2 className="text-xl font-extrabold text-gray-950 mt-1 mb-2">Admin Console Locked</h2>
         <p className="text-xs text-gray-500 mb-6 leading-relaxed">
-          Sign in with your authorized Google account for automatic Cloud Sync, or enter the Master Admin Password.
+          Unlock once with your Master Admin Password or Google — Cloud Sync stays connected automatically on this device.
         </p>
 
         <div className="mb-4">
@@ -159,9 +165,10 @@ const AdminAccessGate: React.FC = () => {
 
           <button
             type="submit"
-            className="w-full py-2.5 bg-[#002FA7] hover:bg-blue-800 text-white font-semibold text-xs rounded transition cursor-pointer shadow-2xs"
+            disabled={submitting}
+            className="w-full py-2.5 bg-[#002FA7] hover:bg-blue-800 text-white font-semibold text-xs rounded transition cursor-pointer shadow-2xs disabled:opacity-60"
           >
-            Unlock Admin Console
+            {submitting ? 'Verifying & Syncing...' : 'Unlock Admin Console'}
           </button>
         </form>
 

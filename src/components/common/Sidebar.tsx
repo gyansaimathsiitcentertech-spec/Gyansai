@@ -20,9 +20,11 @@ import {
   LogOut,
   Menu,
   X,
-  ChevronRight
+  ChevronRight,
+  Link2
 } from 'lucide-react';
 import { InstituteLogo } from './InstituteLogo';
+import { copyTextToClipboard } from '../../utils/examShare';
 
 export const Sidebar: React.FC = () => {
   const {
@@ -37,6 +39,7 @@ export const Sidebar: React.FC = () => {
     firebaseAdminEmail,
     isCloudSyncing,
     signInAdminWithGoogle,
+    generateDeviceSyncLink,
     syncAllExamsToCloud,
     showToast,
     logoutAdmin,
@@ -44,6 +47,23 @@ export const Sidebar: React.FC = () => {
   } = usePortal();
 
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [pairingLoading, setPairingLoading] = useState(false);
+
+  const handleCopyDeviceLink = async () => {
+    if (pairingLoading) return;
+    setPairingLoading(true);
+    try {
+      const res = await generateDeviceSyncLink(24);
+      if (res.success && res.url) {
+        await copyTextToClipboard(res.url);
+        showToast('1-Click Device Sync Link copied! Open it on any phone/PC to sync without Google login.');
+      } else {
+        showToast(res.error || 'Could not generate Device Sync Link.', 'error');
+      }
+    } finally {
+      setPairingLoading(false);
+    }
+  };
 
   // Admin Items
   const adminItems = [
@@ -131,18 +151,30 @@ export const Sidebar: React.FC = () => {
   const renderFooter = () => (
     <div className="p-3 border-t border-gray-200 bg-white">
       {portalMode === 'admin' && (
-        <div className="mb-2">
+        <div className="mb-2 space-y-1.5">
           {firebaseAdminEmail ? (
-            <button
-              type="button"
-              onClick={() => syncAllExamsToCloud()}
-              disabled={isCloudSyncing}
-              className="w-full px-2 py-1 rounded bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-[10px] font-bold flex items-center justify-between cursor-pointer transition"
-              title={`Connected (${firebaseAdminEmail}) — click to push latest exams to cloud`}
-            >
-              <span className="truncate">{isCloudSyncing ? 'Syncing Cloud...' : 'Cloud Sync Ready'}</span>
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0 ml-1" />
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => syncAllExamsToCloud()}
+                disabled={isCloudSyncing}
+                className="w-full px-2 py-1 rounded bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-[10px] font-bold flex items-center justify-between cursor-pointer transition"
+                title={`Auto-Sync active (${firebaseAdminEmail}) — click to push latest updates to cloud`}
+              >
+                <span className="truncate">{isCloudSyncing ? 'Syncing Cloud...' : 'Cloud Sync Ready'}</span>
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0 ml-1" />
+              </button>
+              <button
+                type="button"
+                onClick={handleCopyDeviceLink}
+                disabled={pairingLoading}
+                className="w-full px-2 py-1 rounded bg-slate-50 hover:bg-blue-50 border border-slate-200 hover:border-blue-200 text-slate-700 hover:text-[#002FA7] text-[10px] font-semibold flex items-center justify-between cursor-pointer transition disabled:opacity-60"
+                title="Copy a 1-click link to activate Cloud Sync on another laptop or phone with zero Google login"
+              >
+                <span className="truncate">{pairingLoading ? 'Creating Link...' : 'Pair Another Device'}</span>
+                <Link2 className="w-3 h-3 shrink-0 ml-1" />
+              </button>
+            </>
           ) : (
             <button
               type="button"
@@ -151,7 +183,7 @@ export const Sidebar: React.FC = () => {
                 if (!res.success && res.error) showToast(res.error, 'error');
               }}
               className="w-full px-2 py-1 rounded bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 text-[10px] font-bold text-left cursor-pointer transition"
-              title="Connect Google Cloud Sync so student mobile links work across devices"
+              title="Connect Cloud Sync once so all exams, courses, and images sync across devices"
             >
               Connect Cloud Sync &rarr;
             </button>

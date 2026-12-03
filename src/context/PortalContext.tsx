@@ -43,12 +43,28 @@ import {
   fetchAllPublicExamsFromFirestore,
   submitPublicRegistrationToFirestore,
   submitAttemptToFirestore,
+  deleteAttemptFromFirestore,
+  syncPortalSettingsToFirestore,
+  syncPortalCatalogToFirestore,
   fetchAdminCloudState,
   isVerifiedAdminSignedIn,
   classifyFirestoreSyncError,
   sanitizeFirestoreId,
   type ExamSyncResult
 } from '../utils/firestoreSync';
+import {
+  isSupabaseCloudEnabled,
+  supabaseCheckSessionStatus,
+  supabaseAdminPasswordLogin,
+  supabaseClaimAdminPasscode,
+  supabaseExchangeGoogleSession,
+  supabaseMintDeviceLink,
+  supabaseRedeemDeviceLink,
+  supabaseUpdateAdminPasscode,
+  supabaseRevokeAllDevices,
+  supabaseAdminLogout,
+  supabaseFetchPublicPortalConfig
+} from '../utils/supabaseApi';
 import {
   getQuestionImageSrc,
   normalizeQuestionImageUrl,
@@ -134,10 +150,22 @@ interface PortalContextType {
   isAdminAuthenticated: boolean;
   firebaseAdminEmail: string | null;
   isCloudSyncing: boolean;
+  cloudSessionMeta: {
+    passwordConfigured: boolean;
+    needsPasswordClaim: boolean;
+    tableReady: boolean;
+    authMethod?: 'google' | 'session';
+  };
   adminLoginModalOpen: boolean;
   setAdminLoginModalOpen: (open: boolean) => void;
-  loginAdmin: (password: string, emailOrUsername?: string) => { success: boolean; error?: string };
+  loginAdmin: (
+    password: string,
+    emailOrUsername?: string
+  ) => Promise<{ success: boolean; error?: string; cloudConnected?: boolean; needsSetup?: boolean }>;
   signInAdminWithGoogle: () => Promise<{ success: boolean; error?: string }>;
+  generateDeviceSyncLink: (ttlHours?: number) => Promise<{ success: boolean; url?: string; expiresAt?: string; error?: string }>;
+  claimCloudPasscode: (password: string) => Promise<{ success: boolean; error?: string }>;
+  revokeOtherDevices: () => Promise<{ success: boolean; error?: string }>;
   syncAllExamsToCloud: () => Promise<void>;
   syncSingleExamToCloud: (examObj: Exam, options?: { notifySuccess?: boolean }) => Promise<ExamSyncResult | null>;
   logoutAdmin: () => void;
@@ -566,6 +594,16 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   );
   const [firebaseAdminEmail, setFirebaseAdminEmail] = useState<string | null>(null);
   const [isCloudSyncing, setIsCloudSyncing] = useState<boolean>(false);
+  const [cloudSessionMeta, setCloudSessionMeta] = useState<{
+    passwordConfigured: boolean;
+    needsPasswordClaim: boolean;
+    tableReady: boolean;
+    authMethod?: 'google' | 'session';
+  }>({
+    passwordConfigured: false,
+    needsPasswordClaim: false,
+    tableReady: false
+  });
   const [adminLoginModalOpen, setAdminLoginModalOpen] = useState<boolean>(false);
 
   const [portalModeState, setPortalModeState] = useState<PortalMode>(() => {
@@ -881,6 +919,271 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   };
 
+  const cloudHydrateInFlightRef = useRef<Promise<void> | null>(null);
+
+  const hydrateAndSyncAdminCloud = async () => {
+    if (!isVerifiedAdminSignedIn()) return;
+    if (cloudHydrateInFlightRef.current) return cloudHydrateInFlightRef.current;
+
+    const run = (async () => {
+      setIsCloudSyncing(true);
+      try {
+        // Always hydrate full-resolution local images from IndexedDB BEFORE merging cloud state or saving back to storage!
+        await ensureIdbHydrated();
+        const cloudState = await fetchAdminCloudState();
+        if (cloudState) {
+          if (cloudState.settings && typeof cloudState.settings === 'object') {
+            setSettings(prev => {
+              const merged = { ...prev, ...cloudState.settings };
+              saveToStorage('settings', merged);
+              return merged;
+            });
+          }
+          if (cloudState.catalog) {
+            if (Array.isArray(cloudState.catalog.courses) && cloudState.catalog.courses.length > 0) {
+              const filtered = filterDeleted('courses', cloudState.catalog.courses);
+              setCourses(filtered);
+              saveToStorage('courses', filtered);
+            }
+            if (Array.isArray(cloudState.catalog.test_series) && cloudState.catalog.test_series.length > 0) {
+              const filtered = filterDeleted('testSeries', cloudState.catalog.test_series);
+              setTestSeries(filtered);
+              saveToStorage('testSeries', filtered);
+            }
+            if (Array.isArray(cloudState.catalog.batches) && cloudState.catalog.batches.length > 0) {
+              const filtered = filterDeleted('batches', cloudState.catalog.batches);
+              setBatches(filtered);
+              saveToStorage('batches', filtered);
+            }
+            if (Array.isArray(cloudState.catalog.study_materials) && cloudState.catalog.study_materials.length > 0) {
+              const filtered = filterDeleted('studyMaterials', cloudState.catalog.study_materials);
+              setStudyMaterials(filtered);
+              saveToStorage('studyMaterials', filtered);
+            }
+            if (Array.isArray(cloudState.catalog.notifications) && cloudState.catalog.notifications.length > 0) {
+              const filtered = filterDeleted('notifications', cloudState.catalog.notifications);
+              setNotifications(filtered);
+              saveToStorage('notifications', filtered);
+            }
+          }
+          if (cloudState.folders.length > 0) {
+            setFolders(prev => {
+              const map = new Map(prev.map(f => [f.id, f]));
+              cloudState.folders.forEach(cf => {
+                if (!getDeletedIds('folders').has(cf.id)) {
+                  map.set(cf.id, { ...cf, ...(map.get(cf.id) || {}) });
+                }
+              });
+              const merged = Array.from(map.values());
+              saveToStorage('folders', merged);
+              return merged;
+            });
+          }
+          if (cloudState.questions.length > 0) {
+            setQuestions(prev => {
+              const map = new Map(prev.map(q => [q.id, q]));
+              cloudState.questions.forEach(cq => {
+                if (getDeletedIds('questions').has(cq.id)) return;
+                const ex = map.get(cq.id);
+                map.set(cq.id, ex ? mergeQuestionRecord(ex, cq) : cq);
+              });
+              const merged = Array.from(map.values());
+              saveToStorage('questions', merged);
+              return merged;
+            });
+          }
+          if (cloudState.exams.length > 0) {
+            setExams(prev => {
+              const next = [...prev];
+              cloudState.exams.forEach(ce => {
+                if (getDeletedIds('exams').has(ce.id)) return;
+                const idx = next.findIndex(
+                  e => e.id.toLowerCase() === ce.id.toLowerCase() || e.code.toLowerCase() === ce.code.toLowerCase()
+                );
+                if (idx >= 0) {
+                  const existing = next[idx];
+                  const cloudHasQs = ce.questions && ce.questions.length > 0;
+                  next[idx] = {
+                    ...ce,
+                    ...existing,
+                    questions: cloudHasQs
+                      ? mergeQuestionArrays(existing.questions, ce.questions)
+                      : existing.questions,
+                    sections: existing.sections?.length ? existing.sections : ce.sections
+                  };
+                } else {
+                  next.unshift(ce);
+                }
+              });
+              saveToStorage('exams', next);
+              return next;
+            });
+          }
+          if (cloudState.registrations.length > 0) {
+            setUsers(prev => {
+              const map = new Map(prev.map(u => [u.id, u]));
+              cloudState.registrations.forEach(reg => {
+                if (getDeletedIds('users').has(reg.id)) return;
+                const existingByPhone = prev.find(u => u.phone && reg.phone && u.phone.replace(/\D/g, '') === reg.phone.replace(/\D/g, ''));
+                if (!existingByPhone) {
+                  map.set(reg.id, reg);
+                }
+              });
+              const merged = Array.from(map.values());
+              saveToStorage('users', merged);
+              return merged;
+            });
+          }
+          if (cloudState.attempts.length > 0) {
+            setAttempts(prev => {
+              const map = new Map(prev.map(a => [a.id, a]));
+              cloudState.attempts.forEach(ca => {
+                if (getDeletedIds('attempts').has(ca.id)) return;
+                if (!map.has(ca.id)) map.set(ca.id, ca);
+              });
+              const merged = Array.from(map.values());
+              saveToStorage('attempts', merged);
+              return merged;
+            });
+          }
+        }
+
+        // Push ONLY local folders & exams not yet present in Cloud (avoids unnecessary read/write amplification)
+        const existingCloudFolderIds = new Set(
+          (cloudState?.folders || []).map(f => sanitizeFirestoreId(f.id, 'folder').toLowerCase())
+        );
+        const existingCloudExamQCounts = new Map<string, number>();
+        (cloudState?.exams || []).forEach(ce => {
+          const count = ce.questions?.length || 0;
+          if (ce.id) existingCloudExamQCounts.set(sanitizeFirestoreId(ce.id, 'exam').toLowerCase(), count);
+          if (ce.code) existingCloudExamQCounts.set(ce.code.toLowerCase().trim(), count);
+        });
+
+        let abortedBgSync = false;
+        for (const f of foldersRef.current) {
+          const safeFolderKey = sanitizeFirestoreId(f.id, 'folder').toLowerCase();
+          if (existingCloudFolderIds.has(safeFolderKey)) continue;
+          try {
+            await syncFolderToFirestore(f);
+          } catch (err) {
+            const info = classifyFirestoreSyncError(err);
+            if (info.fatal) {
+              abortedBgSync = true;
+              showToast(info.userMessage, 'error');
+              break;
+            }
+          }
+        }
+
+        if (!abortedBgSync) {
+          for (const ex of examsRef.current) {
+            const safeExamKey = sanitizeFirestoreId(ex.id, 'exam').toLowerCase();
+            const codeKey = (ex.code || '').toLowerCase().trim();
+            const resolvedQs = resolveExamQuestions(ex, questionsRef.current);
+            const cloudCount =
+              existingCloudExamQCounts.get(safeExamKey) ??
+              (codeKey ? existingCloudExamQCounts.get(codeKey) : undefined);
+            if (cloudCount !== undefined && (cloudCount > 0 || resolvedQs.length === 0)) {
+              continue;
+            }
+            try {
+              const bgRes = await syncExamAndQuestionsToFirestore({ ...ex, questions: resolvedQs }, questionsRef.current);
+              applyUploadedImageUrls(bgRes.uploadedImageUrls);
+            } catch (err) {
+              const info = classifyFirestoreSyncError(err);
+              if (info.fatal) {
+                showToast(info.userMessage, 'error');
+                break;
+              }
+            }
+          }
+        }
+      } catch (err) {
+        const info = classifyFirestoreSyncError(err);
+        console.warn('Cloud sync load error:', info.kind, info.rawMessage);
+        if (info.kind === 'quota' || info.kind === 'permission') {
+          showToast(info.userMessage, 'error');
+        }
+      } finally {
+        setIsCloudSyncing(false);
+        cloudHydrateInFlightRef.current = null;
+      }
+    })();
+
+    cloudHydrateInFlightRef.current = run;
+    return run;
+  };
+
+  // Auto-restore persistent 30-day device Cloud Sync session (HttpOnly cookie) OR redeem 1-click ?cloudpair= link on mount
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        if (typeof window !== 'undefined') {
+          const params = new URLSearchParams(window.location.search);
+          const pairToken = params.get('cloudpair');
+          if (pairToken) {
+            // Immediately strip pairing token from URL bar so it never lingers in browser history
+            params.delete('cloudpair');
+            const cleanQuery = params.toString();
+            const cleanUrl = `${window.location.pathname}${cleanQuery ? `?${cleanQuery}` : ''}${window.location.hash}`;
+            try {
+              window.history.replaceState({}, '', cleanUrl);
+            } catch {}
+
+            const redeemed = await supabaseRedeemDeviceLink(pairToken);
+            if (cancelled) return;
+            if (redeemed.success) {
+              const email = redeemed.email || ADMIN_EMAIL;
+              setFirebaseAdminEmail(email);
+              setCloudSessionMeta(prev => ({ ...prev, authMethod: 'session' }));
+              enterAdminConsole(false);
+              showToast('Device paired! One-Time Cloud Sync is active on this device — no Google login needed.');
+              hydrateAndSyncAdminCloud().catch(() => {});
+              return;
+            } else if (redeemed.error) {
+              showToast(redeemed.error, 'error');
+            }
+          }
+        }
+
+        const status = await supabaseCheckSessionStatus();
+        if (cancelled || !status) return;
+        setCloudSessionMeta({
+          passwordConfigured: status.passwordConfigured,
+          needsPasswordClaim: status.needsPasswordClaim,
+          tableReady: status.tableReady,
+          authMethod: status.authMethod
+        });
+        if (status.authenticated) {
+          const email = status.email || ADMIN_EMAIL;
+          setFirebaseAdminEmail(email);
+          setIsAdminAuthenticated(true);
+          writeAdminAuthFlag(true);
+          if (typeof window !== 'undefined' && !hasExamRouteInLocation() && !sessionStorage.getItem('cbt_active_taking_exam')) {
+            const pathLower = window.location.pathname.toLowerCase();
+            const savedMode = readSavedPortalMode();
+            if (pathLower.includes('/admin') || savedMode === 'admin') {
+              const adminUser = INITIAL_USERS.find(u => u.role === 'admin') || INITIAL_USERS[0];
+              setCurrentUser(prev => (prev?.role === 'admin' ? prev : adminUser));
+              if (portalModeRef.current !== 'admin') {
+                portalModeRef.current = 'admin';
+                setPortalModeState('admin');
+                writeSavedPortalMode('admin');
+              }
+            }
+          }
+          hydrateAndSyncAdminCloud().catch(() => {});
+        }
+      } catch {
+        // Non-fatal fallback
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Monitor Firebase Auth state for admin cloud sync & session recovery after refresh
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
@@ -888,6 +1191,8 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setFirebaseAdminEmail(fbUser.email);
         setIsAdminAuthenticated(true);
         writeAdminAuthFlag(true);
+        // Exchange Google token for a persistent 30-day HttpOnly server session so future visits need zero login
+        supabaseExchangeGoogleSession().catch(() => {});
         if (typeof window !== 'undefined' && !hasExamRouteInLocation() && !sessionStorage.getItem('cbt_active_taking_exam')) {
           const pathLower = window.location.pathname.toLowerCase();
           const savedMode = readSavedPortalMode();
@@ -901,156 +1206,8 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             }
           }
         }
-        setIsCloudSyncing(true);
-        try {
-          // Always hydrate full-resolution local images from IndexedDB BEFORE merging cloud state or saving back to storage!
-          await ensureIdbHydrated();
-          const cloudState = await fetchAdminCloudState();
-          if (cloudState) {
-            if (cloudState.folders.length > 0) {
-              setFolders(prev => {
-                const map = new Map(prev.map(f => [f.id, f]));
-                cloudState.folders.forEach(cf => {
-                  if (!getDeletedIds('folders').has(cf.id)) {
-                    map.set(cf.id, { ...cf, ...(map.get(cf.id) || {}) });
-                  }
-                });
-                const merged = Array.from(map.values());
-                saveToStorage('folders', merged);
-                return merged;
-              });
-            }
-            if (cloudState.questions.length > 0) {
-              setQuestions(prev => {
-                const map = new Map(prev.map(q => [q.id, q]));
-                cloudState.questions.forEach(cq => {
-                  if (getDeletedIds('questions').has(cq.id)) return;
-                  const ex = map.get(cq.id);
-                  map.set(cq.id, ex ? mergeQuestionRecord(ex, cq) : cq);
-                });
-                const merged = Array.from(map.values());
-                saveToStorage('questions', merged);
-                return merged;
-              });
-            }
-            if (cloudState.exams.length > 0) {
-              setExams(prev => {
-                const next = [...prev];
-                cloudState.exams.forEach(ce => {
-                  if (getDeletedIds('exams').has(ce.id)) return;
-                  const idx = next.findIndex(
-                    e => e.id.toLowerCase() === ce.id.toLowerCase() || e.code.toLowerCase() === ce.code.toLowerCase()
-                  );
-                  if (idx >= 0) {
-                    const existing = next[idx];
-                    const cloudHasQs = ce.questions && ce.questions.length > 0;
-                    next[idx] = {
-                      ...ce,
-                      ...existing,
-                      questions: cloudHasQs
-                        ? mergeQuestionArrays(existing.questions, ce.questions)
-                        : existing.questions,
-                      sections: existing.sections?.length ? existing.sections : ce.sections
-                    };
-                  } else {
-                    next.unshift(ce);
-                  }
-                });
-                saveToStorage('exams', next);
-                return next;
-              });
-            }
-            if (cloudState.registrations.length > 0) {
-              setUsers(prev => {
-                const map = new Map(prev.map(u => [u.id, u]));
-                cloudState.registrations.forEach(reg => {
-                  if (getDeletedIds('users').has(reg.id)) return;
-                  const existingByPhone = prev.find(u => u.phone && reg.phone && u.phone.replace(/\D/g, '') === reg.phone.replace(/\D/g, ''));
-                  if (!existingByPhone) {
-                    map.set(reg.id, reg);
-                  }
-                });
-                const merged = Array.from(map.values());
-                saveToStorage('users', merged);
-                return merged;
-              });
-            }
-            if (cloudState.attempts.length > 0) {
-              setAttempts(prev => {
-                const map = new Map(prev.map(a => [a.id, a]));
-                cloudState.attempts.forEach(ca => {
-                  if (getDeletedIds('attempts').has(ca.id)) return;
-                  if (!map.has(ca.id)) map.set(ca.id, ca);
-                });
-                const merged = Array.from(map.values());
-                saveToStorage('attempts', merged);
-                return merged;
-              });
-            }
-          }
-
-          // Push ONLY local folders & exams not yet present in Firestore (avoids unnecessary read/write amplification)
-          const existingCloudFolderIds = new Set(
-            (cloudState?.folders || []).map(f => sanitizeFirestoreId(f.id, 'folder').toLowerCase())
-          );
-          const existingCloudExamQCounts = new Map<string, number>();
-          (cloudState?.exams || []).forEach(ce => {
-            const count = ce.questions?.length || 0;
-            if (ce.id) existingCloudExamQCounts.set(sanitizeFirestoreId(ce.id, 'exam').toLowerCase(), count);
-            if (ce.code) existingCloudExamQCounts.set(ce.code.toLowerCase().trim(), count);
-          });
-
-          let abortedBgSync = false;
-          for (const f of foldersRef.current) {
-            const safeFolderKey = sanitizeFirestoreId(f.id, 'folder').toLowerCase();
-            if (existingCloudFolderIds.has(safeFolderKey)) continue;
-            try {
-              await syncFolderToFirestore(f);
-            } catch (err) {
-              const info = classifyFirestoreSyncError(err);
-              if (info.fatal) {
-                abortedBgSync = true;
-                showToast(info.userMessage, 'error');
-                break;
-              }
-            }
-          }
-
-          if (!abortedBgSync) {
-            for (const ex of examsRef.current) {
-              const safeExamKey = sanitizeFirestoreId(ex.id, 'exam').toLowerCase();
-              const codeKey = (ex.code || '').toLowerCase().trim();
-              const resolvedQs = resolveExamQuestions(ex, questionsRef.current);
-              const cloudCount =
-                existingCloudExamQCounts.get(safeExamKey) ??
-                (codeKey ? existingCloudExamQCounts.get(codeKey) : undefined);
-              // Skip if already in cloud with questions (or if local also has 0 questions);
-              // auto-heal if missing from cloud OR if cloud has 0 questions while local has assigned questions!
-              if (cloudCount !== undefined && (cloudCount > 0 || resolvedQs.length === 0)) {
-                continue;
-              }
-              try {
-                const bgRes = await syncExamAndQuestionsToFirestore({ ...ex, questions: resolvedQs }, questionsRef.current);
-                applyUploadedImageUrls(bgRes.uploadedImageUrls);
-              } catch (err) {
-                const info = classifyFirestoreSyncError(err);
-                if (info.fatal) {
-                  showToast(info.userMessage, 'error');
-                  break;
-                }
-              }
-            }
-          }
-        } catch (err) {
-          const info = classifyFirestoreSyncError(err);
-          console.warn('Cloud sync load error:', info.kind, info.rawMessage);
-          if (info.kind === 'quota' || info.kind === 'permission') {
-            showToast(info.userMessage, 'error');
-          }
-        } finally {
-          setIsCloudSyncing(false);
-        }
-      } else {
+        await hydrateAndSyncAdminCloud();
+      } else if (!isVerifiedAdminSignedIn()) {
         setFirebaseAdminEmail(null);
       }
     });
@@ -1720,13 +1877,50 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         .catch(() => {});
     }
 
-    // 3. Hydrate public exams from Firestore on portal views (skip on direct /?cbt= or /?exam= routes,
-    // which already perform a targeted single-exam lookup and avoid burning quota on full-collection scans)
+    // 3. Hydrate public exams & synced portal catalog/settings from Cloud with ZERO login required
     if (!hasExamRouteInLocation()) {
       fetchAllPublicExamsFromFirestore()
         .then(publicExams => {
           if (publicExams.length > 0) {
             mergeRemoteExamsAndQuestions(publicExams);
+          }
+        })
+        .catch(() => {});
+
+      supabaseFetchPublicPortalConfig()
+        .then(pubCfg => {
+          if (!pubCfg) return;
+          if (pubCfg.portal_settings && typeof pubCfg.portal_settings === 'object') {
+            setSettings(prev => {
+              const merged = { ...prev, ...pubCfg.portal_settings };
+              saveToStorage('settings', merged);
+              return merged;
+            });
+          }
+          if (Array.isArray(pubCfg.courses) && pubCfg.courses.length > 0) {
+            const next = filterDeleted('courses', pubCfg.courses);
+            setCourses(next);
+            saveToStorage('courses', next);
+          }
+          if (Array.isArray(pubCfg.test_series) && pubCfg.test_series.length > 0) {
+            const next = filterDeleted('testSeries', pubCfg.test_series);
+            setTestSeries(next);
+            saveToStorage('testSeries', next);
+          }
+          if (Array.isArray(pubCfg.batches) && pubCfg.batches.length > 0) {
+            const next = filterDeleted('batches', pubCfg.batches);
+            setBatches(next);
+            saveToStorage('batches', next);
+          }
+          if (Array.isArray(pubCfg.study_materials) && pubCfg.study_materials.length > 0) {
+            const next = filterDeleted('studyMaterials', pubCfg.study_materials);
+            setStudyMaterials(next);
+            saveToStorage('studyMaterials', next);
+          }
+          if (Array.isArray(pubCfg.notifications) && pubCfg.notifications.length > 0) {
+            const next = filterDeleted('notifications', pubCfg.notifications);
+            setNotifications(next);
+            saveToStorage('notifications', next);
           }
         })
         .catch(() => {});
@@ -1782,7 +1976,22 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const updateSettings = (newSettings: Partial<InstituteSettings>) => {
-    setSettings(prev => ({ ...prev, ...newSettings }));
+    setSettings(prev => {
+      const next = { ...prev, ...newSettings };
+      if (isVerifiedAdminSignedIn()) {
+        syncPortalSettingsToFirestore(next).catch(() => {});
+        if (newSettings.adminPassword && newSettings.adminPassword.trim().length >= 6) {
+          supabaseUpdateAdminPasscode(newSettings.adminPassword.trim())
+            .then(res => {
+              if (res.persistedInCloud) {
+                setCloudSessionMeta(m => ({ ...m, passwordConfigured: true, needsPasswordClaim: false }));
+              }
+            })
+            .catch(() => {});
+        }
+      }
+      return next;
+    });
     showToast('Institute settings saved successfully!');
   };
 
@@ -2337,6 +2546,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const deleteAttempt = (id: string) => {
     markDeleted('attempts', id);
     setAttempts(prev => prev.filter(a => a.id !== id));
+    deleteAttemptFromFirestore(id).catch(() => {});
     showToast('Attempt record removed.');
   };
 
@@ -2361,13 +2571,21 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       uploadedAt: new Date().toISOString().split('T')[0],
       downloadCount: 0
     };
-    setStudyMaterials(prev => [newMat, ...prev]);
+    setStudyMaterials(prev => {
+      const next = [newMat, ...prev];
+      if (isVerifiedAdminSignedIn()) syncPortalCatalogToFirestore('study_materials', next).catch(() => {});
+      return next;
+    });
     showToast(`Study material "${newMat.title}" uploaded.`);
   };
 
   const deleteStudyMaterial = (id: string) => {
     markDeleted('studyMaterials', id);
-    setStudyMaterials(prev => prev.filter(m => m.id !== id));
+    setStudyMaterials(prev => {
+      const next = prev.filter(m => m.id !== id);
+      if (isVerifiedAdminSignedIn()) syncPortalCatalogToFirestore('study_materials', next).catch(() => {});
+      return next;
+    });
     showToast('Study material deleted.');
   };
 
@@ -2377,13 +2595,21 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       id: 'notif-' + Date.now(),
       createdAt: new Date().toLocaleString()
     };
-    setNotifications(prev => [newNotif, ...prev]);
+    setNotifications(prev => {
+      const next = [newNotif, ...prev];
+      if (isVerifiedAdminSignedIn()) syncPortalCatalogToFirestore('notifications', next).catch(() => {});
+      return next;
+    });
     showToast('Notification published to students.');
   };
 
   const deleteNotification = (id: string) => {
     markDeleted('notifications', id);
-    setNotifications(prev => prev.filter(n => n.id !== id));
+    setNotifications(prev => {
+      const next = prev.filter(n => n.id !== id);
+      if (isVerifiedAdminSignedIn()) syncPortalCatalogToFirestore('notifications', next).catch(() => {});
+      return next;
+    });
     showToast('Notification removed.');
   };
 
@@ -2393,18 +2619,30 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       id: 'crs-' + Date.now(),
       enrolledCount: 0
     };
-    setCourses(prev => [newCourse, ...prev]);
+    setCourses(prev => {
+      const next = [newCourse, ...prev];
+      if (isVerifiedAdminSignedIn()) syncPortalCatalogToFirestore('courses', next).catch(() => {});
+      return next;
+    });
     showToast(`Course "${newCourse.title}" created.`);
   };
 
   const updateCourse = (id: string, data: Partial<Course>) => {
-    setCourses(prev => prev.map(c => c.id === id ? { ...c, ...data } : c));
+    setCourses(prev => {
+      const next = prev.map(c => c.id === id ? { ...c, ...data } : c);
+      if (isVerifiedAdminSignedIn()) syncPortalCatalogToFirestore('courses', next).catch(() => {});
+      return next;
+    });
     showToast('Course updated.');
   };
 
   const deleteCourse = (id: string) => {
     markDeleted('courses', id);
-    setCourses(prev => prev.filter(c => c.id !== id));
+    setCourses(prev => {
+      const next = prev.filter(c => c.id !== id);
+      if (isVerifiedAdminSignedIn()) syncPortalCatalogToFirestore('courses', next).catch(() => {});
+      return next;
+    });
     showToast('Course deleted.');
   };
 
@@ -2414,18 +2652,30 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       id: 'ts-' + Date.now(),
       enrolledCount: 0
     };
-    setTestSeries(prev => [newTS, ...prev]);
+    setTestSeries(prev => {
+      const next = [newTS, ...prev];
+      if (isVerifiedAdminSignedIn()) syncPortalCatalogToFirestore('test_series', next).catch(() => {});
+      return next;
+    });
     showToast(`Test Series "${newTS.title}" created.`);
   };
 
   const updateTestSeries = (id: string, data: Partial<TestSeries>) => {
-    setTestSeries(prev => prev.map(t => t.id === id ? { ...t, ...data } : t));
+    setTestSeries(prev => {
+      const next = prev.map(t => t.id === id ? { ...t, ...data } : t);
+      if (isVerifiedAdminSignedIn()) syncPortalCatalogToFirestore('test_series', next).catch(() => {});
+      return next;
+    });
     showToast('Test Series updated.');
   };
 
   const deleteTestSeries = (id: string) => {
     markDeleted('testSeries', id);
-    setTestSeries(prev => prev.filter(t => t.id !== id));
+    setTestSeries(prev => {
+      const next = prev.filter(t => t.id !== id);
+      if (isVerifiedAdminSignedIn()) syncPortalCatalogToFirestore('test_series', next).catch(() => {});
+      return next;
+    });
     showToast('Test series deleted.');
   };
 
@@ -2682,12 +2932,49 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return adminUser;
   };
 
-  const loginAdmin = (password: string, _emailOrUsername?: string): { success: boolean; error?: string } => {
+  const loginAdmin = async (
+    password: string,
+    _emailOrUsername?: string
+  ): Promise<{ success: boolean; error?: string; cloudConnected?: boolean; needsSetup?: boolean }> => {
+    const trimmed = password.trim();
     const expectedPassword = (settings.adminPassword || 'admin123').trim();
-    if (password.trim() === expectedPassword) {
+
+    // 1. Try server-verified password login first so Cloud Sync connects automatically with ZERO Google sign-in!
+    if (await isSupabaseCloudEnabled()) {
+      const serverRes = await supabaseAdminPasswordLogin(trimmed);
+      if (serverRes.success) {
+        const email = serverRes.email || ADMIN_EMAIL;
+        setFirebaseAdminEmail(email);
+        setCloudSessionMeta(prev => ({ ...prev, passwordConfigured: true, needsPasswordClaim: false, authMethod: 'session' }));
+        const adminUser = enterAdminConsole(false);
+        hydrateAndSyncAdminCloud().catch(() => {});
+        showToast(`Admin unlocked & Cloud Sync connected automatically! Welcome, ${adminUser.name}.`);
+        return { success: true, cloudConnected: true };
+      }
+      // If server passcode IS configured and rejected the submitted password, do not allow fallback bypass
+      if (!serverRes.needsSetup) {
+        return {
+          success: false,
+          error: serverRes.error || 'Invalid administrator password. Please check your credentials.'
+        };
+      }
+      // Server passcode not set yet: allow local password unlock and notify admin to save/claim once
+      if (trimmed === expectedPassword) {
+        const adminUser = enterAdminConsole(false);
+        showToast(`Welcome, ${adminUser.name}! Save your Cloud Passcode once in Settings to auto-sync all devices.`);
+        return { success: true, cloudConnected: false, needsSetup: true };
+      }
+      return {
+        success: false,
+        error: 'Invalid administrator password. Please check your credentials.'
+      };
+    }
+
+    // 2. Local non-Supabase dev mode fallback
+    if (trimmed === expectedPassword) {
       const adminUser = enterAdminConsole(false);
       showToast(`Admin access granted. Welcome, ${adminUser.name}!`);
-      return { success: true };
+      return { success: true, cloudConnected: false };
     }
     return {
       success: false,
@@ -2707,8 +2994,10 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         };
       }
       setFirebaseAdminEmail(result.user.email);
+      // Issue persistent 30-day HttpOnly session cookie so this device stays connected automatically
+      await supabaseExchangeGoogleSession().catch(() => {});
       enterAdminConsole(false);
-      showToast('Google Cloud Sync connected! Exams & image questions now sync across all mobile links.');
+      showToast('One-Time Cloud Sync connected! This device will stay synced automatically.');
       return { success: true };
     } catch (err: any) {
       const code = String(err?.code || '');
@@ -2744,10 +3033,52 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   };
 
+  const generateDeviceSyncLink = async (
+    ttlHours = 24
+  ): Promise<{ success: boolean; url?: string; expiresAt?: string; error?: string }> => {
+    const res = await supabaseMintDeviceLink(ttlHours);
+    if (!res.success || !res.pairToken) {
+      return { success: false, error: res.error || 'Connect Cloud Sync first to generate a device link.' };
+    }
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    const url = `${origin}/?cloudpair=${encodeURIComponent(res.pairToken)}`;
+    return { success: true, url, expiresAt: res.expiresAt };
+  };
+
+  const claimCloudPasscode = async (password: string): Promise<{ success: boolean; error?: string }> => {
+    const res = await supabaseClaimAdminPasscode(password);
+    if (!res.success) {
+      return { success: false, error: res.error || 'Could not set Cloud Sync passcode.' };
+    }
+    const email = res.email || ADMIN_EMAIL;
+    setFirebaseAdminEmail(email);
+    setCloudSessionMeta(prev => ({ ...prev, passwordConfigured: true, needsPasswordClaim: false, authMethod: 'session' }));
+    setSettings(prev => ({ ...prev, adminPassword: password.trim() }));
+    enterAdminConsole(true);
+    hydrateAndSyncAdminCloud().catch(() => {});
+    showToast('One-Time Cloud Sync passcode saved! Any admin device can now sync using this password (no Google login needed).');
+    return { success: true };
+  };
+
+  const revokeOtherDevices = async (): Promise<{ success: boolean; error?: string }> => {
+    const res = await supabaseRevokeAllDevices();
+    if (!res.success) {
+      return { success: false, error: res.error || 'Failed to revoke other devices.' };
+    }
+    showToast(
+      res.revokedAcrossDevices
+        ? 'All other paired devices have been signed out.'
+        : 'Current session refreshed. Run supabase-schema.sql once to enable global device revocation.'
+    );
+    return { success: true };
+  };
+
   const logoutAdmin = () => {
     setIsAdminAuthenticated(false);
+    setFirebaseAdminEmail(null);
     writeAdminAuthFlag(false);
     writeSavedPortalMode('landing');
+    supabaseAdminLogout().catch(() => {});
     signOut(auth).catch(() => {});
     const studentUser = users.find(u => u.role === 'student') || INITIAL_USERS[1];
     setCurrentUser(studentUser);
@@ -2804,10 +3135,14 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         isAdminAuthenticated,
         firebaseAdminEmail,
         isCloudSyncing,
+        cloudSessionMeta,
         adminLoginModalOpen,
         setAdminLoginModalOpen,
         loginAdmin,
         signInAdminWithGoogle,
+        generateDeviceSyncLink,
+        claimCloudPasscode,
+        revokeOtherDevices,
         syncAllExamsToCloud,
         syncSingleExamToCloud,
         logoutAdmin,

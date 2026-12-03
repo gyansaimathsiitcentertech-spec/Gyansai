@@ -28,7 +28,7 @@ export const AuthModal: React.FC = () => {
 
   if (!authModalOpen) return null;
 
-  const handleLogin = (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     const query = emailOrRoll.trim().toLowerCase();
     const found = users.find(u =>
@@ -37,7 +37,7 @@ export const AuthModal: React.FC = () => {
     );
 
     if (found && found.role === 'admin') {
-      const res = loginAdmin(password);
+      const res = await loginAdmin(password);
       if (res.success) {
         setAuthModalOpen(false);
       } else {

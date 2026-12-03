@@ -22,6 +22,7 @@ export const LoginView: React.FC = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [googleLoading, setGoogleLoading] = useState(false);
+  const [adminLoading, setAdminLoading] = useState(false);
 
   const handleGoogleAdminSignIn = async () => {
     setErrorMsg('');
@@ -36,7 +37,7 @@ export const LoginView: React.FC = () => {
     }
   };
 
-  const handleSignIn = (e: React.FormEvent) => {
+  const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
 
@@ -46,9 +47,14 @@ export const LoginView: React.FC = () => {
         return;
       }
 
-      const result = loginAdmin(password.trim());
-      if (!result.success) {
-        setErrorMsg(result.error || 'Invalid administrator password.');
+      setAdminLoading(true);
+      try {
+        const result = await loginAdmin(password.trim());
+        if (!result.success) {
+          setErrorMsg(result.error || 'Invalid administrator password.');
+        }
+      } finally {
+        setAdminLoading(false);
       }
     } else {
       // Student login
@@ -251,9 +257,12 @@ export const LoginView: React.FC = () => {
 
             <button
               type="submit"
-              className="w-full py-2.5 bg-[#002FA7] hover:bg-blue-800 text-white font-medium text-sm rounded cursor-pointer transition shadow-2xs"
+              disabled={adminLoading}
+              className="w-full py-2.5 bg-[#002FA7] hover:bg-blue-800 text-white font-medium text-sm rounded cursor-pointer transition shadow-2xs disabled:opacity-60"
             >
-              {roleTab === 'admin' ? 'Sign In as Administrator' : 'Sign In'}
+              {roleTab === 'admin'
+                ? (adminLoading ? 'Verifying & Connecting Cloud Sync...' : 'Sign In as Administrator')
+                : 'Sign In'}
             </button>
           </form>
 

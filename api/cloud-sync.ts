@@ -10,6 +10,17 @@ const STORAGE_BUCKET = 'exam-images';
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024; // 2 MB per question image
 const DEFAULT_ALLOWED_HEADERS = 'Content-Type, Authorization, X-Requested-With, Accept';
 const DEFAULT_ALLOWED_METHODS = 'GET, POST, OPTIONS';
+const ADMIN_SESSION_COOKIE = 'gyansai_cloud_session';
+const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
+const PUBLIC_CONFIG_KEYS = new Set([
+  'portal_settings',
+  'courses',
+  'test_series',
+  'batches',
+  'study_materials',
+  'notifications',
+  'teachers_public'
+]);
 
 let cachedJwks: { keys: Record<string, any>[]; fetchedAt: number } | null = null;
 
@@ -212,18 +223,248 @@ async function getFirebaseJwks(forceRefresh = false): Promise<Record<string, any
   return keys;
 }
 
-/**
- * Cryptographically verifies the Firebase Auth ID token sent by the Admin Console
- * against Google's official Firebase JWKS using Web Crypto (RSASSA-PKCS1-v1_5 + SHA-256).
- * Requires verified email matching the authorized institute admin account.
- */
-async function verifyAdminRequest(req: any): Promise<{ ok: true; uid: string; email: string } | { ok: false; error: string }> {
-  const rawAuth = req?.headers?.authorization || req?.headers?.Authorization || '';
-  const authHeader = Array.isArray(rawAuth) ? rawAuth[0] : String(rawAuth);
-  if (!authHeader.startsWith('Bearer ')) {
-    return { ok: false, error: 'Missing admin authentication token. Please connect Google Cloud Sync.' };
+function uint8ArrayToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
   }
-  const idToken = authHeader.slice('Bearer '.length).trim();
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+function timingSafeEqualStrings(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  return timingSafeEqualBytes(enc.encode(a), enc.encode(b));
+}
+
+function parseCookies(req: any): Record<string, string> {
+  const raw = req?.headers?.cookie || req?.headers?.Cookie || '';
+  const header = Array.isArray(raw) ? raw.join('; ') : String(raw);
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  header.split(';').forEach(part => {
+    const idx = part.indexOf('=');
+    if (idx <= 0) return;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) out[key] = decodeURIComponent(val);
+  });
+  return out;
+}
+
+function isLocalHttpRequest(req: any): boolean {
+  const host = getRequestHost(req);
+  const proto = String(req?.headers?.['x-forwarded-proto'] || '').toLowerCase();
+  return (host.startsWith('localhost') || host.startsWith('127.0.0.1')) && proto !== 'https';
+}
+
+function setAdminSessionCookie(req: any, res: any, token: string): void {
+  const isLocalHttp = isLocalHttpRequest(req);
+  const cookieAttrs = isLocalHttp
+    ? `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/api/cloud-sync; Max-Age=${SESSION_TTL_SECONDS}; HttpOnly; SameSite=Lax`
+    : `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/api/cloud-sync; Max-Age=${SESSION_TTL_SECONDS}; HttpOnly; Secure; SameSite=None; Partitioned`;
+  res.setHeader('Set-Cookie', cookieAttrs);
+}
+
+function clearAdminSessionCookie(req: any, res: any): void {
+  const isLocalHttp = isLocalHttpRequest(req);
+  const cookieAttrs = isLocalHttp
+    ? `${ADMIN_SESSION_COOKIE}=; Path=/api/cloud-sync; Max-Age=0; HttpOnly; SameSite=Lax`
+    : `${ADMIN_SESSION_COOKIE}=; Path=/api/cloud-sync; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`;
+  res.setHeader('Set-Cookie', cookieAttrs);
+}
+
+async function deriveHmacKey(cfg: { url: string; serviceKey: string }): Promise<CryptoKey> {
+  const secretMaterial = getEnv('ADMIN_SESSION_SECRET') || cfg.serviceKey;
+  const seedBytes = new TextEncoder().encode(`gyansai-cloud-session-v1:${cfg.url}:${secretMaterial}`);
+  const hashBuf = await globalThis.crypto.subtle.digest('SHA-256', seedBytes);
+  return globalThis.crypto.subtle.importKey(
+    'raw',
+    hashBuf,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify']
+  );
+}
+
+interface SignedAdminTokenPayload {
+  kind: 'session' | 'device_pair';
+  sub: string;
+  email: string;
+  ver: number;
+  iat: number;
+  exp: number;
+}
+
+async function signServerAdminToken(
+  cfg: { url: string; serviceKey: string },
+  payload: SignedAdminTokenPayload
+): Promise<string> {
+  const key = await deriveHmacKey(cfg);
+  const payloadBytes = new TextEncoder().encode(JSON.stringify(payload));
+  const payloadB64 = uint8ArrayToBase64Url(payloadBytes);
+  const signingInput = new TextEncoder().encode(`gs1.${payloadB64}`);
+  const sigBuf = await globalThis.crypto.subtle.sign('HMAC', key, signingInput);
+  const sigB64 = uint8ArrayToBase64Url(new Uint8Array(sigBuf));
+  return `gs1.${payloadB64}.${sigB64}`;
+}
+
+async function verifyServerAdminToken(
+  cfg: { url: string; serviceKey: string },
+  token: string,
+  expectedKind: 'session' | 'device_pair'
+): Promise<{ ok: true; payload: SignedAdminTokenPayload } | { ok: false; error: string }> {
+  if (!token || token.length > 2048 || !token.startsWith('gs1.')) {
+    return { ok: false, error: 'Invalid cloud session token.' };
+  }
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts[0] !== 'gs1') {
+    return { ok: false, error: 'Malformed cloud session token.' };
+  }
+  try {
+    const key = await deriveHmacKey(cfg);
+    const signingInput = new TextEncoder().encode(`gs1.${parts[1]}`);
+    const sigBytes = base64UrlToUint8Array(parts[2]);
+    const valid = await globalThis.crypto.subtle.verify('HMAC', key, sigBytes, signingInput);
+    if (!valid) {
+      return { ok: false, error: 'Invalid cloud session signature.' };
+    }
+    const payload = decodeBase64UrlJson(parts[1]) as SignedAdminTokenPayload | null;
+    if (!payload || payload.kind !== expectedKind) {
+      return { ok: false, error: 'Wrong token type.' };
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+      return { ok: false, error: 'Cloud session expired. Please reconnect once.' };
+    }
+    return { ok: true, payload };
+  } catch {
+    return { ok: false, error: 'Unable to verify cloud session token.' };
+  }
+}
+
+async function hashPasscodePbkdf2(password: string): Promise<string> {
+  const salt = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(salt);
+  const keyMaterial = await globalThis.crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const derived = await globalThis.crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' },
+    keyMaterial,
+    256
+  );
+  return `pbkdf2_sha256$100000$${uint8ArrayToBase64Url(salt)}$${uint8ArrayToBase64Url(new Uint8Array(derived))}`;
+}
+
+async function verifyPasscodePbkdf2(password: string, stored: string): Promise<boolean> {
+  const parts = String(stored || '').split('$');
+  if (parts.length !== 4 || parts[0] !== 'pbkdf2_sha256') return false;
+  const iterations = Number(parts[1]);
+  if (!Number.isFinite(iterations) || iterations < 10000 || iterations > 500000) return false;
+  try {
+    const salt = base64UrlToUint8Array(parts[2]);
+    const expected = base64UrlToUint8Array(parts[3]);
+    const keyMaterial = await globalThis.crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(password),
+      'PBKDF2',
+      false,
+      ['deriveBits']
+    );
+    const derived = await globalThis.crypto.subtle.deriveBits(
+      { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
+      keyMaterial,
+      expected.length * 8
+    );
+    return timingSafeEqualBytes(new Uint8Array(derived), expected);
+  } catch {
+    return false;
+  }
+}
+
+interface AdminAuthConfigRecord {
+  passcodeHash?: string;
+  sessionVersion: number;
+  updatedAt?: string;
+}
+
+async function getAdminAuthConfig(
+  cfg: { url: string; serviceKey: string }
+): Promise<{ tableReady: boolean; record: AdminAuthConfigRecord }> {
+  try {
+    const res = await sbRest(cfg, 'portal_cloud_config?select=payload&id=eq.admin_auth&limit=1');
+    if (!res.ok) {
+      return { tableReady: false, record: { sessionVersion: 1 } };
+    }
+    const rows = (await res.json()) as Array<{ payload?: Record<string, any> }>;
+    const payload = Array.isArray(rows) && rows[0]?.payload && typeof rows[0].payload === 'object'
+      ? rows[0].payload
+      : {};
+    return {
+      tableReady: true,
+      record: {
+        passcodeHash: typeof payload.passcodeHash === 'string' ? payload.passcodeHash : undefined,
+        sessionVersion: typeof payload.sessionVersion === 'number' && payload.sessionVersion >= 1 ? payload.sessionVersion : 1,
+        updatedAt: typeof payload.updatedAt === 'string' ? payload.updatedAt : undefined
+      }
+    };
+  } catch {
+    return { tableReady: false, record: { sessionVersion: 1 } };
+  }
+}
+
+async function saveAdminAuthConfig(
+  cfg: { url: string; serviceKey: string },
+  record: AdminAuthConfigRecord
+): Promise<boolean> {
+  try {
+    const res = await sbRest(cfg, 'portal_cloud_config?on_conflict=id', {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates,return=minimal',
+      body: {
+        id: 'admin_auth',
+        is_public: false,
+        payload: {
+          ...(record.passcodeHash ? { passcodeHash: record.passcodeHash } : {}),
+          sessionVersion: record.sessionVersion || 1,
+          updatedAt: new Date().toISOString()
+        },
+        updated_at: new Date().toISOString()
+      }
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+function getExpectedAdminEmail(): string {
+  return (
+    getEnv('ADMIN_EMAIL') ||
+    getEnv('VITE_FIREBASE_ADMIN_EMAIL') ||
+    DEFAULT_ADMIN_EMAIL
+  ).toLowerCase();
+}
+
+/**
+ * Cryptographically verifies a Firebase Auth Google ID token against Google's JWKS.
+ */
+async function verifyFirebaseIdToken(
+  idToken: string
+): Promise<{ ok: true; uid: string; email: string } | { ok: false; error: string }> {
   if (!idToken || idToken.length > 8192) {
     return { ok: false, error: 'Invalid authentication token.' };
   }
@@ -241,15 +482,11 @@ async function verifyAdminRequest(req: any): Promise<{ ok: true; uid: string; em
   }
 
   const projectId = getEnv('FIREBASE_PROJECT_ID') || getEnv('VITE_FIREBASE_PROJECT_ID') || DEFAULT_FIREBASE_PROJECT_ID;
-  const expectedAdmin = (
-    getEnv('ADMIN_EMAIL') ||
-    getEnv('VITE_FIREBASE_ADMIN_EMAIL') ||
-    DEFAULT_ADMIN_EMAIL
-  ).toLowerCase();
+  const expectedAdmin = getExpectedAdminEmail();
 
   const nowSec = Math.floor(Date.now() / 1000);
   if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
-    return { ok: false, error: 'Admin session expired. Please refresh or reconnect Google Cloud Sync.' };
+    return { ok: false, error: 'Admin session expired. Please refresh or reconnect Cloud Sync.' };
   }
   if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
     return { ok: false, error: 'Invalid token issue timestamp.' };
@@ -296,6 +533,73 @@ async function verifyAdminRequest(req: any): Promise<{ ok: true; uid: string; em
   } catch {
     return { ok: false, error: 'Unable to verify admin credentials right now.' };
   }
+}
+
+/**
+ * Verifies Admin access via EITHER:
+ * 1. Signed Server Admin Session Token (Authorization: Bearer gs1... or HttpOnly cookie with CSRF check), OR
+ * 2. Verified Firebase Google ID Token (Authorization: Bearer eyJ...).
+ */
+async function verifyAdminRequest(
+  req: any,
+  cfg?: { url: string; serviceKey: string } | null
+): Promise<{ ok: true; uid: string; email: string; authMethod: 'google' | 'session' } | { ok: false; error: string }> {
+  const rawAuth = req?.headers?.authorization || req?.headers?.Authorization || '';
+  const authHeader = Array.isArray(rawAuth) ? rawAuth[0] : String(rawAuth);
+
+  if (authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice('Bearer '.length).trim();
+    if (token.startsWith('gs1.')) {
+      if (!cfg) return { ok: false, error: 'Cloud backend not configured.' };
+      const verified = await verifyServerAdminToken(cfg, token, 'session');
+      if (!verified.ok) return verified;
+      const { record } = await getAdminAuthConfig(cfg);
+      if (verified.payload.ver < record.sessionVersion) {
+        return { ok: false, error: 'Device session was revoked. Please sign in again.' };
+      }
+      return {
+        ok: true,
+        uid: verified.payload.sub,
+        email: verified.payload.email,
+        authMethod: 'session'
+      };
+    }
+
+    const googleRes = await verifyFirebaseIdToken(token);
+    if (googleRes.ok) {
+      return { ...googleRes, authMethod: 'google' };
+    }
+    return googleRes;
+  }
+
+  // Fallback: HttpOnly signed session cookie (enforces CSRF header on mutating POST requests)
+  if (cfg) {
+    const cookies = parseCookies(req);
+    const cookieToken = cookies[ADMIN_SESSION_COOKIE];
+    if (cookieToken && cookieToken.startsWith('gs1.')) {
+      if (req.method !== 'GET') {
+        const rawXrw = req?.headers?.['x-requested-with'] || req?.headers?.['X-Requested-With'] || '';
+        const xrw = Array.isArray(rawXrw) ? rawXrw[0] : String(rawXrw);
+        if (!xrw) {
+          return { ok: false, error: 'Missing required CSRF verification header.' };
+        }
+      }
+      const verified = await verifyServerAdminToken(cfg, cookieToken, 'session');
+      if (!verified.ok) return verified;
+      const { record } = await getAdminAuthConfig(cfg);
+      if (verified.payload.ver < record.sessionVersion) {
+        return { ok: false, error: 'Device session was revoked. Please sign in again.' };
+      }
+      return {
+        ok: true,
+        uid: verified.payload.sub,
+        email: verified.payload.email,
+        authMethod: 'session'
+      };
+    }
+  }
+
+  return { ok: false, error: 'Missing admin authentication. Unlock Admin Console or connect Cloud Sync.' };
 }
 
 let cachedUseBearerForSecret: boolean | null = null;
@@ -627,6 +931,70 @@ export default async function handler(req: any, res: any) {
   try {
     // =========================== GET ROUTES ===========================
     if (req.method === 'GET') {
+      // 0. Session status check (?action=session-status) — restores persistent 30-day device cloud sync automatically
+      if (queryAction === 'session-status') {
+        const authCheck = await verifyAdminRequest(req, cfg);
+        const envPasscode = getEnv('ADMIN_PASSCODE');
+        const { tableReady, record } = await getAdminAuthConfig(cfg);
+        const passwordConfigured = Boolean(envPasscode || record.passcodeHash);
+        const needsPasswordClaim = !passwordConfigured && tableReady;
+
+        if (authCheck.ok) {
+          // If authenticated via Google token, also issue/refresh a 30-day HttpOnly session cookie so future refreshes need zero login
+          let issuedToken: string | undefined;
+          if (authCheck.authMethod === 'google') {
+            const nowSec = Math.floor(Date.now() / 1000);
+            issuedToken = await signServerAdminToken(cfg, {
+              kind: 'session',
+              sub: authCheck.uid,
+              email: authCheck.email,
+              ver: record.sessionVersion,
+              iat: nowSec,
+              exp: nowSec + SESSION_TTL_SECONDS
+            });
+            setAdminSessionCookie(req, res, issuedToken);
+          }
+          return res.status(200).json({
+            success: true,
+            authenticated: true,
+            email: authCheck.email,
+            authMethod: authCheck.authMethod,
+            passwordConfigured,
+            needsPasswordClaim,
+            tableReady,
+            ...(issuedToken ? { token: issuedToken } : {})
+          });
+        }
+
+        return res.status(200).json({
+          success: true,
+          authenticated: false,
+          passwordConfigured,
+          needsPasswordClaim,
+          tableReady
+        });
+      }
+
+      // 0b. Public portal catalog & settings (?action=public-portal) — zero login required for students/devices
+      if (queryAction === 'public-portal') {
+        try {
+          const cfgRes = await sbRest(cfg, 'portal_cloud_config?select=id,payload&is_public=eq.true&limit=20');
+          if (!cfgRes.ok) {
+            return res.status(200).json({ success: true, data: {} });
+          }
+          const rows = (await cfgRes.json()) as Array<{ id: string; payload: any }>;
+          const out: Record<string, any> = {};
+          (Array.isArray(rows) ? rows : []).forEach(row => {
+            if (row?.id && PUBLIC_CONFIG_KEYS.has(row.id)) {
+              out[row.id] = row.payload;
+            }
+          });
+          return res.status(200).json({ success: true, data: out });
+        } catch {
+          return res.status(200).json({ success: true, data: {} });
+        }
+      }
+
       // 1. Public single exam lookup (?action=exam&code=GYAN-4031)
       if (queryAction === 'exam') {
         const rawCode = req.query?.code || req.query?.id || '';
@@ -638,8 +1006,8 @@ export default async function handler(req: any, res: any) {
         const cleanLower = codeParam.toLowerCase();
         const safeId = sanitizeId(codeParam, 'exam');
 
-        // Check if admin token is present so admin can preview Draft exams too
-        const adminCheck = req?.headers?.authorization ? await verifyAdminRequest(req) : { ok: false as const, error: '' };
+        // Check if admin token/cookie is present so admin can preview Draft exams too
+        const adminCheck = await verifyAdminRequest(req, cfg);
 
         // Query 1: exact match by code_lower via URLSearchParams (immune to PostgREST or() syntax injection)
         const byCodeParams = new URLSearchParams();
@@ -734,17 +1102,18 @@ export default async function handler(req: any, res: any) {
 
       // 3. Full Admin State (?action=admin-state) — ADMIN AUTH REQUIRED
       if (queryAction === 'admin-state') {
-        const authCheck = await verifyAdminRequest(req);
+        const authCheck = await verifyAdminRequest(req, cfg);
         if (!authCheck.ok) {
           return res.status(401).json({ success: false, error: authCheck.error });
         }
 
-        const [foldersRes, examsRes, qsRes, regsRes, attsRes] = await Promise.all([
+        const [foldersRes, examsRes, qsRes, regsRes, attsRes, cfgRes] = await Promise.all([
           sbRest(cfg, 'portal_folders?select=*&order=updated_at.desc&limit=200'),
           sbRest(cfg, 'portal_exams?select=*&order=updated_at.desc&limit=200'),
           sbRest(cfg, 'portal_exam_questions?select=*&order=order_index.asc&limit=2000'),
           sbRest(cfg, 'portal_registrations?select=*&order=submitted_at.desc&limit=500'),
-          sbRest(cfg, 'portal_attempts?select=*&order=submitted_at.desc&limit=500')
+          sbRest(cfg, 'portal_attempts?select=*&order=submitted_at.desc&limit=500'),
+          sbRest(cfg, 'portal_cloud_config?select=id,payload&is_public=eq.true&limit=20').catch(() => null)
         ]);
 
         const folderRows = foldersRes.ok ? ((await foldersRes.json()) as any[]) : [];
@@ -752,6 +1121,13 @@ export default async function handler(req: any, res: any) {
         const qRows = qsRes.ok ? ((await qsRes.json()) as any[]) : [];
         const regRows = regsRes.ok ? ((await regsRes.json()) as any[]) : [];
         const attRows = attsRes.ok ? ((await attsRes.json()) as any[]) : [];
+        const cfgRows = cfgRes && cfgRes.ok ? ((await cfgRes.json()) as Array<{ id: string; payload: any }>) : [];
+        const portalConfig: Record<string, any> = {};
+        (Array.isArray(cfgRows) ? cfgRows : []).forEach(r => {
+          if (r?.id && PUBLIC_CONFIG_KEYS.has(r.id)) {
+            portalConfig[r.id] = r.payload;
+          }
+        });
 
         const folders = folderRows.map(d => ({
           id: d.id,
@@ -828,7 +1204,22 @@ export default async function handler(req: any, res: any) {
 
         return res.status(200).json({
           success: true,
-          data: { folders, exams, questions: allQuestions, registrations, attempts }
+          data: {
+            folders,
+            exams,
+            questions: allQuestions,
+            registrations,
+            attempts,
+            settings: portalConfig.portal_settings || undefined,
+            catalog: {
+              ...(Array.isArray(portalConfig.courses) ? { courses: portalConfig.courses } : {}),
+              ...(Array.isArray(portalConfig.test_series) ? { test_series: portalConfig.test_series } : {}),
+              ...(Array.isArray(portalConfig.batches) ? { batches: portalConfig.batches } : {}),
+              ...(Array.isArray(portalConfig.study_materials) ? { study_materials: portalConfig.study_materials } : {}),
+              ...(Array.isArray(portalConfig.notifications) ? { notifications: portalConfig.notifications } : {}),
+              ...(Array.isArray(portalConfig.teachers_public) ? { teachers_public: portalConfig.teachers_public } : {})
+            }
+          }
         });
       }
 
@@ -929,10 +1320,267 @@ export default async function handler(req: any, res: any) {
         return res.status(200).json({ success: true, id: attemptId });
       }
 
-      // ---- ALL REMAINING ACTIONS REQUIRE VERIFIED ADMIN GOOGLE SIGN-IN ----
-      const authCheck = await verifyAdminRequest(req);
+      // ---- ADMIN SESSION AUTH ROUTES (No per-device Google login needed!) ----
+
+      // A. Server-verified Admin Password Login -> issues 30-day persistent HttpOnly Cloud Sync session
+      if (action === 'admin-password-login') {
+        const submitted = typeof body.password === 'string' ? body.password.trim() : '';
+        if (!submitted || submitted.length > 128) {
+          return res.status(400).json({ success: false, error: 'Please enter the administrator password.' });
+        }
+
+        const envPasscode = getEnv('ADMIN_PASSCODE');
+        const { tableReady, record } = await getAdminAuthConfig(cfg);
+        let valid = false;
+
+        if (envPasscode) {
+          valid = timingSafeEqualStrings(submitted, envPasscode);
+        } else if (record.passcodeHash) {
+          valid = await verifyPasscodePbkdf2(submitted, record.passcodeHash);
+        } else {
+          return res.status(403).json({
+            success: false,
+            needsSetup: true,
+            tableReady,
+            error: tableReady
+              ? 'One-time Cloud Sync passcode not set yet. Claim your Cloud Sync passcode once or sign in with Google once.'
+              : 'Set ADMIN_PASSCODE in Vercel Environment Variables (or sign in with Google once & share a 1-Click Device Sync Link).'
+          });
+        }
+
+        if (!valid) {
+          return res.status(401).json({ success: false, error: 'Incorrect administrator passcode.' });
+        }
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        const adminEmail = getExpectedAdminEmail();
+        const token = await signServerAdminToken(cfg, {
+          kind: 'session',
+          sub: 'admin-passcode',
+          email: adminEmail,
+          ver: record.sessionVersion,
+          iat: nowSec,
+          exp: nowSec + SESSION_TTL_SECONDS
+        });
+        setAdminSessionCookie(req, res, token);
+        return res.status(200).json({
+          success: true,
+          token,
+          email: adminEmail,
+          authMethod: 'session'
+        });
+      }
+
+      // B. One-time First-Run Admin Cloud Passcode Claim (locked permanently once claimed or when ADMIN_PASSCODE env is set)
+      if (action === 'claim-admin-passcode') {
+        const envPasscode = getEnv('ADMIN_PASSCODE');
+        if (envPasscode) {
+          return res.status(403).json({ success: false, error: 'Admin passcode is already managed by server configuration.' });
+        }
+        const { tableReady, record } = await getAdminAuthConfig(cfg);
+        if (!tableReady) {
+          return res.status(503).json({
+            success: false,
+            error: 'Run the updated supabase-schema.sql once in Supabase SQL Editor (or set ADMIN_PASSCODE in Vercel) to enable passcode storage.'
+          });
+        }
+        if (record.passcodeHash) {
+          return res.status(403).json({ success: false, error: 'Cloud Sync passcode has already been claimed. Sign in with your passcode.' });
+        }
+
+        const chosen = typeof body.password === 'string' ? body.password.trim() : '';
+        if (chosen.length < 6 || chosen.length > 128) {
+          return res.status(400).json({ success: false, error: 'Choose a passcode between 6 and 128 characters.' });
+        }
+
+        const passcodeHash = await hashPasscodePbkdf2(chosen);
+        const saved = await saveAdminAuthConfig(cfg, {
+          passcodeHash,
+          sessionVersion: record.sessionVersion || 1
+        });
+        if (!saved) {
+          return res.status(502).json({ success: false, error: 'Failed to save Cloud Sync passcode.' });
+        }
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        const adminEmail = getExpectedAdminEmail();
+        const token = await signServerAdminToken(cfg, {
+          kind: 'session',
+          sub: 'admin-passcode',
+          email: adminEmail,
+          ver: record.sessionVersion || 1,
+          iat: nowSec,
+          exp: nowSec + SESSION_TTL_SECONDS
+        });
+        setAdminSessionCookie(req, res, token);
+        return res.status(200).json({
+          success: true,
+          token,
+          email: adminEmail,
+          authMethod: 'session'
+        });
+      }
+
+      // C. Redeem a 1-Click One-Time Device Sync Link (?cloudpair=...) -> connects this device with ZERO login!
+      if (action === 'redeem-device-link') {
+        const pairToken = typeof body.pairToken === 'string' ? body.pairToken.trim() : '';
+        const verified = await verifyServerAdminToken(cfg, pairToken, 'device_pair');
+        if (!verified.ok) {
+          return res.status(401).json({ success: false, error: verified.error });
+        }
+        const { record } = await getAdminAuthConfig(cfg);
+        if (verified.payload.ver < record.sessionVersion) {
+          return res.status(401).json({ success: false, error: 'This device sync link has been revoked. Generate a fresh one.' });
+        }
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        const token = await signServerAdminToken(cfg, {
+          kind: 'session',
+          sub: 'paired-device',
+          email: verified.payload.email,
+          ver: record.sessionVersion,
+          iat: nowSec,
+          exp: nowSec + SESSION_TTL_SECONDS
+        });
+        setAdminSessionCookie(req, res, token);
+        return res.status(200).json({
+          success: true,
+          token,
+          email: verified.payload.email,
+          authMethod: 'session'
+        });
+      }
+
+      // D. Logout (clears persistent HttpOnly session cookie)
+      if (action === 'admin-logout') {
+        clearAdminSessionCookie(req, res);
+        return res.status(200).json({ success: true });
+      }
+
+      // ---- ALL REMAINING ACTIONS REQUIRE VERIFIED ADMIN (Google OR Signed Server Session) ----
+      const authCheck = await verifyAdminRequest(req, cfg);
       if (!authCheck.ok) {
         return res.status(401).json({ success: false, error: authCheck.error });
+      }
+
+      // 0a. Exchange Google Sign-In for a persistent 30-day HttpOnly device session
+      if (action === 'exchange-google-session') {
+        const { record } = await getAdminAuthConfig(cfg);
+        const nowSec = Math.floor(Date.now() / 1000);
+        const token = await signServerAdminToken(cfg, {
+          kind: 'session',
+          sub: authCheck.uid,
+          email: authCheck.email,
+          ver: record.sessionVersion,
+          iat: nowSec,
+          exp: nowSec + SESSION_TTL_SECONDS
+        });
+        setAdminSessionCookie(req, res, token);
+        return res.status(200).json({
+          success: true,
+          token,
+          email: authCheck.email,
+          authMethod: 'session'
+        });
+      }
+
+      // 0b. Mint a 1-Click Device Sync Link (allows pairing another laptop/mobile with ZERO Google login)
+      if (action === 'mint-device-link') {
+        const ttlHours = safeInt(body.ttlHours, 24, 1, 72);
+        const { record } = await getAdminAuthConfig(cfg);
+        const nowSec = Math.floor(Date.now() / 1000);
+        const expSec = nowSec + ttlHours * 3600;
+        const pairToken = await signServerAdminToken(cfg, {
+          kind: 'device_pair',
+          sub: authCheck.uid,
+          email: authCheck.email,
+          ver: record.sessionVersion,
+          iat: nowSec,
+          exp: expSec
+        });
+        return res.status(200).json({
+          success: true,
+          pairToken,
+          expiresAt: new Date(expSec * 1000).toISOString()
+        });
+      }
+
+      // 0c. Update Cloud Sync Admin Passcode (hashed with PBKDF2-SHA256 in Supabase)
+      if (action === 'update-admin-passcode') {
+        const newPassword = typeof body.password === 'string' ? body.password.trim() : '';
+        if (newPassword.length < 6 || newPassword.length > 128) {
+          return res.status(400).json({ success: false, error: 'Admin passcode must be 6 to 128 characters.' });
+        }
+        const { tableReady, record } = await getAdminAuthConfig(cfg);
+        if (!tableReady) {
+          return res.status(200).json({
+            success: true,
+            persistedInCloud: false,
+            note: 'Run the updated supabase-schema.sql once (or set ADMIN_PASSCODE in Vercel) to sync passcode across devices.'
+          });
+        }
+        const passcodeHash = await hashPasscodePbkdf2(newPassword);
+        const saved = await saveAdminAuthConfig(cfg, {
+          passcodeHash,
+          sessionVersion: record.sessionVersion || 1
+        });
+        return res.status(200).json({ success: true, persistedInCloud: saved });
+      }
+
+      // 0d. Revoke all previously paired devices (bumps sessionVersion & refreshes current device)
+      if (action === 'revoke-device-sessions') {
+        const { tableReady, record } = await getAdminAuthConfig(cfg);
+        const nextVersion = (record.sessionVersion || 1) + 1;
+        if (tableReady) {
+          await saveAdminAuthConfig(cfg, {
+            ...(record.passcodeHash ? { passcodeHash: record.passcodeHash } : {}),
+            sessionVersion: nextVersion
+          });
+        }
+        const nowSec = Math.floor(Date.now() / 1000);
+        const token = await signServerAdminToken(cfg, {
+          kind: 'session',
+          sub: authCheck.uid,
+          email: authCheck.email,
+          ver: nextVersion,
+          iat: nowSec,
+          exp: nowSec + SESSION_TTL_SECONDS
+        });
+        setAdminSessionCookie(req, res, token);
+        return res.status(200).json({
+          success: true,
+          token,
+          sessionVersion: nextVersion,
+          revokedAcrossDevices: tableReady
+        });
+      }
+
+      // 0e. Sync Public Portal Config / Catalog (settings, courses, test_series, batches, study_materials, notifications)
+      if (action === 'sync-portal-config') {
+        const key = typeof body.key === 'string' ? body.key.trim() : '';
+        if (!PUBLIC_CONFIG_KEYS.has(key)) {
+          return res.status(400).json({ success: false, error: 'Invalid portal config key.' });
+        }
+        let payload = body.payload;
+        if (key === 'portal_settings' && payload && typeof payload === 'object' && !Array.isArray(payload)) {
+          const { adminPassword: _stripPwd, ...safeSettings } = payload as Record<string, any>;
+          payload = safeSettings;
+        }
+        const upRes = await sbRest(cfg, 'portal_cloud_config?on_conflict=id', {
+          method: 'POST',
+          prefer: 'resolution=merge-duplicates,return=minimal',
+          body: {
+            id: key,
+            is_public: true,
+            payload: payload ?? {},
+            updated_at: new Date().toISOString()
+          }
+        });
+        if (!upRes.ok) {
+          // Non-fatal if user hasn't created portal_cloud_config table yet
+          return res.status(200).json({ success: true, persistedInCloud: false });
+        }
+        return res.status(200).json({ success: true, persistedInCloud: true });
       }
 
       // 1. Sync Folder

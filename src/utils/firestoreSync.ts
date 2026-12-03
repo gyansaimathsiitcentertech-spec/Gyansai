@@ -53,6 +53,7 @@ import {
 } from './imageCompress';
 import {
   isSupabaseCloudEnabled,
+  isCloudSessionActive,
   supabaseSyncFolder,
   supabaseDeleteFolder,
   supabaseSyncExamAndQuestions,
@@ -62,7 +63,8 @@ import {
   supabaseSubmitRegistration,
   supabaseSubmitAttempt,
   supabaseDeleteAttempt,
-  supabaseFetchAdminState
+  supabaseFetchAdminState,
+  supabaseSyncPortalConfig
 } from './supabaseApi';
 
 const SAFE_FIRESTORE_IMAGE_CHARS = 760000;
@@ -85,10 +87,14 @@ export function sanitizeFirestoreId(raw: string, fallbackPrefix = 'doc'): string
   return cleaned || `${fallbackPrefix}-${Date.now()}`;
 }
 
-export function isVerifiedAdminSignedIn(): boolean {
+export function isFirebaseGoogleAdminSignedIn(): boolean {
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return false;
   return (user.email || '').toLowerCase() === ADMIN_EMAIL.toLowerCase();
+}
+
+export function isVerifiedAdminSignedIn(): boolean {
+  return isCloudSessionActive() || isFirebaseGoogleAdminSignedIn();
 }
 
 function clampString(val: unknown, max: number): string {
@@ -268,11 +274,12 @@ async function fitDataUrlForFirestore(dataUrl: string, maxChars = SAFE_FIRESTORE
 }
 
 export async function syncFolderToFirestore(folder: ExamFolder): Promise<void> {
-  if (!isVerifiedAdminSignedIn() || !auth.currentUser) return;
+  if (!isVerifiedAdminSignedIn()) return;
   if (await isSupabaseCloudEnabled()) {
     await supabaseSyncFolder(folder);
     return;
   }
+  if (!isFirebaseGoogleAdminSignedIn() || !auth.currentUser) return;
   const folderId = sanitizeFirestoreId(folder.id, 'folder');
   const path = `folders/${folderId}`;
   try {
@@ -326,7 +333,7 @@ export async function syncExamAndQuestionsToFirestore(
   onProgress?: (done: number, total: number) => void
 ): Promise<ExamSyncResult> {
   const fallbackId = sanitizeFirestoreId(exam.id, 'exam');
-  if (!isVerifiedAdminSignedIn() || !auth.currentUser) {
+  if (!isVerifiedAdminSignedIn()) {
     return { examId: fallbackId, syncedCount: 0, totalCount: 0, failedCount: 0 };
   }
 
@@ -351,11 +358,10 @@ async function executeExamAndQuestionsSync(
   fallbackId: string,
   onProgress?: (done: number, total: number) => void
 ): Promise<ExamSyncResult> {
-  if (!isVerifiedAdminSignedIn() || !auth.currentUser) {
+  if (!isVerifiedAdminSignedIn()) {
     return { examId: fallbackId, syncedCount: 0, totalCount: 0, failedCount: 0 };
   }
 
-  const uid = auth.currentUser.uid;
   const examId = fallbackId;
   const examPath = `exams/${examId}`;
 
@@ -416,6 +422,11 @@ async function executeExamAndQuestionsSync(
       onProgress
     );
   }
+
+  if (!isFirebaseGoogleAdminSignedIn() || !auth.currentUser) {
+    return { examId, syncedCount: 0, totalCount: resolvedQuestions.length, failedCount: 0 };
+  }
+  const uid = auth.currentUser.uid;
 
   try {
     const examRef = doc(db, 'exams', examId);
@@ -631,6 +642,7 @@ export async function deleteExamFromFirestore(examId: string): Promise<void> {
     await supabaseDeleteExam(examId);
     return;
   }
+  if (!isFirebaseGoogleAdminSignedIn()) return;
   const safeId = sanitizeFirestoreId(examId, 'exam');
   const path = `exams/${safeId}`;
   try {
@@ -1025,8 +1037,13 @@ async function fitOptionalImageField(raw: string | undefined, maxChars = 420000)
 
 export async function syncPortalSettingsToFirestore(settings: InstituteSettings): Promise<void> {
   if (!isVerifiedAdminSignedIn()) return;
-  if (await isSupabaseCloudEnabled()) return;
-  const uid = auth.currentUser!.uid;
+  if (await isSupabaseCloudEnabled()) {
+    const { adminPassword: _stripPwd, ...publicSettings } = settings;
+    await supabaseSyncPortalConfig('portal_settings', publicSettings);
+    return;
+  }
+  if (!isFirebaseGoogleAdminSignedIn() || !auth.currentUser) return;
+  const uid = auth.currentUser.uid;
   const path = 'portal_settings/main';
 
   try {
@@ -1128,8 +1145,12 @@ export async function syncPortalCatalogToFirestore(
   rawItems: any[]
 ): Promise<void> {
   if (!isVerifiedAdminSignedIn()) return;
-  if (await isSupabaseCloudEnabled()) return;
-  const uid = auth.currentUser!.uid;
+  if (await isSupabaseCloudEnabled()) {
+    await supabaseSyncPortalConfig(catalogId, Array.isArray(rawItems) ? rawItems.slice(0, 100) : []);
+    return;
+  }
+  if (!isFirebaseGoogleAdminSignedIn() || !auth.currentUser) return;
+  const uid = auth.currentUser.uid;
   const path = `portal_catalog/${catalogId}`;
 
   try {
@@ -1203,7 +1224,8 @@ export async function syncAdminWorkspaceToFirestore(
 ): Promise<void> {
   if (!isVerifiedAdminSignedIn()) return;
   if (await isSupabaseCloudEnabled()) return;
-  const uid = auth.currentUser!.uid;
+  if (!isFirebaseGoogleAdminSignedIn() || !auth.currentUser) return;
+  const uid = auth.currentUser.uid;
   const path = `admin_workspace/${docId}`;
 
   try {
@@ -1268,6 +1290,7 @@ export async function deleteAttemptFromFirestore(attemptId: string): Promise<voi
     await supabaseDeleteAttempt(attemptId);
     return;
   }
+  if (!isFirebaseGoogleAdminSignedIn()) return;
   const safeId = sanitizeFirestoreId(attemptId, 'att');
   const path = `exam_attempts/${safeId}`;
   try {
@@ -1391,6 +1414,7 @@ export async function fetchAdminCloudState(): Promise<{
   if (await isSupabaseCloudEnabled()) {
     return await supabaseFetchAdminState();
   }
+  if (!isFirebaseGoogleAdminSignedIn()) return null;
 
   try {
     const [

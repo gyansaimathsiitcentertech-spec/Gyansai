@@ -115,12 +115,21 @@ create table if not exists public.portal_attempts (
 create index if not exists idx_portal_attempts_submitted
   on public.portal_attempts (submitted_at desc);
 
+-- 5b. Cloud Sync Config & Public Portal Catalog (hashed admin passcode + synced settings/courses/test series)
+create table if not exists public.portal_cloud_config (
+  id text primary key,
+  is_public boolean not null default false,
+  payload jsonb not null default '{}'::jsonb,
+  updated_at timestamptz not null default now()
+);
+
 -- 6. Enable Row Level Security (Deny direct anon table access; all access goes securely through /api/cloud-sync)
 alter table public.portal_folders enable row level security;
 alter table public.portal_exams enable row level security;
 alter table public.portal_exam_questions enable row level security;
 alter table public.portal_registrations enable row level security;
 alter table public.portal_attempts enable row level security;
+alter table public.portal_cloud_config enable row level security;
 
 -- Explicitly grant server-side service_role access (required on newer Supabase Postgres projects for sb_secret_* keys)
 grant usage on schema public to service_role;
@@ -129,7 +138,8 @@ grant all on table
   public.portal_exams,
   public.portal_exam_questions,
   public.portal_registrations,
-  public.portal_attempts
+  public.portal_attempts,
+  public.portal_cloud_config
 to service_role;
 
 -- 7. Create Public Storage Bucket for Exam Question Images (1 GB Free Tier, fast CDN delivery)
