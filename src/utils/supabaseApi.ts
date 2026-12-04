@@ -815,6 +815,8 @@ export interface CloudStorageOverview {
   appliedUsedGb?: number;
   vaultLabel?: string;
   maxFileMb?: number;
+  hasSavedPlanConfig?: boolean;
+  configUpdatedAt?: string | null;
   usedBytes: number;
   vaultBytes: number;
   examImagesBytes: number;

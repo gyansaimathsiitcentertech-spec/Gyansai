@@ -1232,10 +1232,16 @@ export default async function handler(req: any, res: any) {
         let appliedUsedGb = 0;
         let vaultLabel = '';
         let maxFileMb = 500;
+        let hasSavedPlanConfig = false;
+        let configUpdatedAt: string | null = null;
         if (planCfgRes && planCfgRes.ok) {
           const planRows = (await planCfgRes.json().catch(() => [])) as Array<{ payload?: Record<string, any> }>;
           const savedPlan = Array.isArray(planRows) ? planRows[0]?.payload : null;
           if (savedPlan && typeof savedPlan === 'object') {
+            hasSavedPlanConfig = true;
+            if (typeof savedPlan.updatedAt === 'string' && savedPlan.updatedAt) {
+              configUpdatedAt = savedPlan.updatedAt;
+            }
             const q = Number(savedPlan.quotaGb);
             if (Number.isFinite(q) && q >= 1 && q <= 102400) effectiveQuotaGb = Math.round(q);
             const au = Number(savedPlan.appliedUsedGb);
@@ -1289,6 +1295,8 @@ export default async function handler(req: any, res: any) {
             appliedUsedGb,
             vaultLabel,
             maxFileMb,
+            hasSavedPlanConfig,
+            configUpdatedAt,
             usedBytes,
             vaultBytes,
             examImagesBytes,

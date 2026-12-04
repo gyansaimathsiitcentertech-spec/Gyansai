@@ -15,6 +15,11 @@ import {
   supabaseFetchStorageOverview,
   supabaseUpdateStorageConfig
 } from '../../utils/supabaseApi';
+import {
+  fetchStorageConfigFromFirestore,
+  syncStorageConfigToFirestore
+} from '../../utils/firestoreSync';
+import { loadFromIndexedDb, saveToIndexedDb } from '../../utils/localDb';
 import { getQuestionImageSrc } from '../../utils/imageCompress';
 
 const ONE_TB_GB = 1024;
@@ -24,21 +29,49 @@ interface SavedStorageConfig {
   quotaGb: number;
   appliedUsedGb: number;
   vaultLabel: string;
+  updatedAt: number;
+}
+
+function normalizeStorageConfig(raw: any): SavedStorageConfig | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const q = Number(raw.quotaGb);
+  if (!Number.isFinite(q) || q < 1 || q > 102400) return null;
+  const quotaGb = Math.round(q);
+  const au = Number(raw.appliedUsedGb);
+  const appliedUsedGb =
+    Number.isFinite(au) && au >= 0 ? Math.min(quotaGb, Math.round(au * 100) / 100) : 0;
+  const vaultLabel = typeof raw.vaultLabel === 'string' ? raw.vaultLabel.slice(0, 60) : '';
+  const ts =
+    typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt)
+      ? raw.updatedAt
+      : typeof raw.updatedAt === 'string'
+        ? Date.parse(raw.updatedAt) || 0
+        : 0;
+  return { quotaGb, appliedUsedGb, vaultLabel, updatedAt: ts };
 }
 
 function readLocalStorageConfig(): SavedStorageConfig {
   try {
-    const saved = JSON.parse(localStorage.getItem(LOCAL_STORAGE_CFG_KEY) || '{}');
-    const q = Number(saved?.quotaGb);
-    const au = Number(saved?.appliedUsedGb);
-    const quotaGb = Number.isFinite(q) && q >= 1 && q <= 102400 ? Math.round(q) : ONE_TB_GB;
-    const appliedUsedGb =
-      Number.isFinite(au) && au >= 0 && au <= quotaGb ? Math.round(au * 100) / 100 : 0;
-    const vaultLabel = typeof saved?.vaultLabel === 'string' ? saved.vaultLabel.slice(0, 60) : '';
-    return { quotaGb, appliedUsedGb, vaultLabel };
+    const raw = localStorage.getItem(LOCAL_STORAGE_CFG_KEY);
+    if (!raw) return { quotaGb: ONE_TB_GB, appliedUsedGb: 0, vaultLabel: '', updatedAt: 0 };
+    const parsed = normalizeStorageConfig(JSON.parse(raw));
+    if (parsed) {
+      // Treat legacy local saves without updatedAt as saved (timestamp 1) so server defaults never wipe them
+      return { ...parsed, updatedAt: parsed.updatedAt > 0 ? parsed.updatedAt : 1 };
+    }
   } catch {
-    return { quotaGb: ONE_TB_GB, appliedUsedGb: 0, vaultLabel: '' };
+    // ignore
   }
+  return { quotaGb: ONE_TB_GB, appliedUsedGb: 0, vaultLabel: '', updatedAt: 0 };
+}
+
+function persistLocalStorageConfig(cfg: SavedStorageConfig): void {
+  try {
+    localStorage.setItem(LOCAL_STORAGE_CFG_KEY, JSON.stringify(cfg));
+  } catch {
+    // ignore storage quota errors
+  }
+  saveToIndexedDb(LOCAL_STORAGE_CFG_KEY, cfg).catch(() => {});
 }
 
 function formatBytes(bytes: number): string {
@@ -114,39 +147,81 @@ export const CloudStorageView: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [quotaGb, appliedUsedGb, vaultLabel]);
 
+  const applyResolvedConfig = (cfg: SavedStorageConfig) => {
+    setQuotaGb(cfg.quotaGb);
+    setAppliedUsedGb(cfg.appliedUsedGb);
+    setVaultLabel(cfg.vaultLabel);
+    persistLocalStorageConfig(cfg);
+  };
+
   const loadStorageOverview = async () => {
     setLoading(true);
     try {
+      // 1. Pick newest local config (localStorage vs IndexedDB) so refreshes never lose edits
+      let bestCfg: SavedStorageConfig = readLocalStorageConfig();
+      const idbRaw = await loadFromIndexedDb<any>(LOCAL_STORAGE_CFG_KEY).catch(() => null);
+      const idbCfg = normalizeStorageConfig(idbRaw);
+      if (idbCfg && idbCfg.updatedAt > bestCfg.updatedAt) {
+        bestCfg = idbCfg;
+        applyResolvedConfig(bestCfg);
+      }
+
+      // 2. Check Supabase Cloud Storage overview (if enabled)
       const sbEnabled = await isSupabaseCloudEnabled();
+      let sbSaved = false;
       if (sbEnabled && firebaseAdminEmail) {
         const overview = await supabaseFetchStorageOverview();
         if (overview) {
           setCloudMode(true);
-          const resolvedQuota = overview.quotaGb || ONE_TB_GB;
-          const resolvedApplied =
-            typeof overview.appliedUsedGb === 'number' && Number.isFinite(overview.appliedUsedGb)
-              ? Math.max(0, Math.min(resolvedQuota, overview.appliedUsedGb))
-              : 0;
-          const resolvedLabel = overview.vaultLabel || '';
-          setQuotaGb(resolvedQuota);
-          setAppliedUsedGb(resolvedApplied);
-          setVaultLabel(resolvedLabel);
           setCloudVaultBytes(Math.max(0, Number(overview.vaultBytes) || 0));
-          try {
-            localStorage.setItem(
-              LOCAL_STORAGE_CFG_KEY,
-              JSON.stringify({
-                quotaGb: resolvedQuota,
-                appliedUsedGb: resolvedApplied,
-                vaultLabel: resolvedLabel
-              })
-            );
-          } catch {}
-          setLastUpdated(new Date().toLocaleTimeString());
-          return;
+
+          if (overview.hasSavedPlanConfig) {
+            sbSaved = true;
+            const serverTs = overview.configUpdatedAt ? Date.parse(overview.configUpdatedAt) || 0 : 0;
+            const serverCfg = normalizeStorageConfig({
+              quotaGb: overview.quotaGb,
+              appliedUsedGb: overview.appliedUsedGb ?? 0,
+              vaultLabel: overview.vaultLabel || '',
+              updatedAt: serverTs > 0 ? serverTs : 1
+            });
+
+            if (serverCfg && (bestCfg.updatedAt === 0 || serverCfg.updatedAt >= bestCfg.updatedAt)) {
+              bestCfg = serverCfg;
+              applyResolvedConfig(bestCfg);
+            } else if (bestCfg.updatedAt > (serverCfg?.updatedAt || 0)) {
+              // Local config is newer than cloud — push local config up so cloud stays synced
+              supabaseUpdateStorageConfig({
+                quotaGb: bestCfg.quotaGb,
+                appliedUsedGb: bestCfg.appliedUsedGb,
+                vaultLabel: bestCfg.vaultLabel
+              }).catch(() => {});
+            }
+          } else if (bestCfg.updatedAt > 0) {
+            // Cloud has no saved config yet, but admin already saved locally — persist to cloud automatically
+            supabaseUpdateStorageConfig({
+              quotaGb: bestCfg.quotaGb,
+              appliedUsedGb: bestCfg.appliedUsedGb,
+              vaultLabel: bestCfg.vaultLabel
+            }).catch(() => {});
+          }
+        } else {
+          setCloudMode(false);
+        }
+      } else {
+        setCloudMode(false);
+      }
+
+      // 3. Check Firestore Cloud config (for Firebase-backed sync)
+      if (!sbSaved) {
+        const fsCfg = await fetchStorageConfigFromFirestore().catch(() => null);
+        if (fsCfg && (bestCfg.updatedAt === 0 || fsCfg.updatedAt >= bestCfg.updatedAt)) {
+          bestCfg = fsCfg;
+          applyResolvedConfig(bestCfg);
+        } else if (bestCfg.updatedAt > 0 && (!fsCfg || bestCfg.updatedAt > fsCfg.updatedAt)) {
+          syncStorageConfigToFirestore(bestCfg).catch(() => {});
         }
       }
-      setCloudMode(false);
+
       setLastUpdated(new Date().toLocaleTimeString());
     } finally {
       setLoading(false);
@@ -297,34 +372,33 @@ export const CloudStorageView: React.FC = () => {
 
     setSavingStorageCfg(true);
     try {
-      setQuotaGb(parsedQuota);
-      setAppliedUsedGb(parsedApplied);
-      setVaultLabel(cleanedLabel);
-      try {
-        localStorage.setItem(
-          LOCAL_STORAGE_CFG_KEY,
-          JSON.stringify({
-            quotaGb: parsedQuota,
-            appliedUsedGb: parsedApplied,
-            vaultLabel: cleanedLabel
-          })
-        );
-      } catch {}
+      const nextCfg: SavedStorageConfig = {
+        quotaGb: parsedQuota,
+        appliedUsedGb: parsedApplied,
+        vaultLabel: cleanedLabel,
+        updatedAt: Date.now()
+      };
+      applyResolvedConfig(nextCfg);
 
-      if (cloudMode && firebaseAdminEmail) {
+      let syncedToCloud = false;
+      const sbEnabled = await isSupabaseCloudEnabled();
+      if (sbEnabled && firebaseAdminEmail) {
         const res = await supabaseUpdateStorageConfig({
-          quotaGb: parsedQuota,
-          appliedUsedGb: parsedApplied,
-          vaultLabel: cleanedLabel
+          quotaGb: nextCfg.quotaGb,
+          appliedUsedGb: nextCfg.appliedUsedGb,
+          vaultLabel: nextCfg.vaultLabel
         });
-        if (!res.success && res.error) {
-          showToast(`Applied locally. Cloud note: ${res.error}`, 'info');
-        } else {
-          showToast('Storage fill and capacity applied and synced to cloud.');
-        }
-      } else {
-        showToast('Storage fill and capacity updated.');
+        if (res.success) syncedToCloud = true;
       }
+
+      const fsOk = await syncStorageConfigToFirestore(nextCfg).catch(() => false);
+      if (fsOk) syncedToCloud = true;
+
+      showToast(
+        syncedToCloud
+          ? 'Storage changes saved permanently and synced to cloud.'
+          : 'Storage changes saved permanently on this device.'
+      );
       setStorageEditorOpen(false);
     } finally {
       setSavingStorageCfg(false);

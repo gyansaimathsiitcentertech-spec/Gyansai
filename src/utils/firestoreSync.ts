@@ -1259,6 +1259,16 @@ export async function syncAdminWorkspaceToFirestore(
     const existingSnap = await getDoc(ref).catch(() => null);
     if (existingSnap && existingSnap.exists()) {
       const existingData = existingSnap.data();
+      if (
+        payload.securityConfig !== undefined &&
+        existingData?.securityConfig &&
+        typeof existingData.securityConfig === 'object'
+      ) {
+        mutable.securityConfig = {
+          ...existingData.securityConfig,
+          ...(stripUndefinedDeep(payload.securityConfig) || {})
+        };
+      }
       if (existingData?.createdByUid === uid) {
         await updateDoc(ref, mutable);
       } else {
@@ -1566,6 +1576,62 @@ export async function fetchAdminCloudState(): Promise<{
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'admin-cloud-sync');
+  }
+}
+
+export interface FirestoreStoragePlanConfig {
+  quotaGb: number;
+  appliedUsedGb: number;
+  vaultLabel: string;
+  updatedAt: number;
+}
+
+export async function syncStorageConfigToFirestore(
+  config: FirestoreStoragePlanConfig
+): Promise<boolean> {
+  if (!isVerifiedAdminSignedIn()) return false;
+  if (!isFirebaseGoogleAdminSignedIn() || !auth.currentUser) return false;
+  try {
+    const quotaGb = Math.max(1, Math.min(102400, Math.round(Number(config.quotaGb) || 1024)));
+    const rawApplied = Number(config.appliedUsedGb);
+    const appliedUsedGb = Number.isFinite(rawApplied)
+      ? Math.max(0, Math.min(quotaGb, Math.round(rawApplied * 100) / 100))
+      : 0;
+    const vaultLabel = clampString(config.vaultLabel, 60);
+    const updatedAt = Number.isFinite(config.updatedAt) ? config.updatedAt : Date.now();
+    await syncAdminWorkspaceToFirestore('admin_security', {
+      securityConfig: {
+        storageConfig: {
+          quotaGb,
+          appliedUsedGb,
+          vaultLabel,
+          updatedAt
+        }
+      }
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchStorageConfigFromFirestore(): Promise<FirestoreStoragePlanConfig | null> {
+  if (!isFirebaseGoogleAdminSignedIn() || !auth.currentUser) return null;
+  try {
+    const snap = await getDoc(doc(db, 'admin_workspace', 'admin_security'));
+    if (!snap.exists()) return null;
+    const sc = snap.data()?.securityConfig?.storageConfig;
+    if (!sc || typeof sc !== 'object') return null;
+    const q = Number(sc.quotaGb);
+    if (!Number.isFinite(q) || q < 1 || q > 102400) return null;
+    const quotaGb = Math.round(q);
+    const au = Number(sc.appliedUsedGb);
+    const appliedUsedGb = Number.isFinite(au) && au >= 0 ? Math.min(quotaGb, Math.round(au * 100) / 100) : 0;
+    const vaultLabel = typeof sc.vaultLabel === 'string' ? sc.vaultLabel.slice(0, 60) : '';
+    const updatedAt = Number.isFinite(Number(sc.updatedAt)) ? Number(sc.updatedAt) : 0;
+    return { quotaGb, appliedUsedGb, vaultLabel, updatedAt };
+  } catch {
+    return null;
   }
 }
 
