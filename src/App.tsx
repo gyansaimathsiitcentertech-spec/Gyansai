@@ -19,7 +19,8 @@ import { LoginView } from './components/public/LoginView';
 import { OnlineExamInterface } from './components/exam/OnlineExamInterface';
 import { ToastContainer } from './components/common/ToastContainer';
 import { InstituteLogo } from './components/common/InstituteLogo';
-import { Lock, Eye, EyeOff } from 'lucide-react';
+import { Lock, Eye, EyeOff, AlertTriangle } from 'lucide-react';
+import { ADMIN_EMAIL } from './firebase';
 
 // Admin Views
 import { AdminDashboard } from './components/admin/AdminDashboard';
@@ -198,8 +199,26 @@ const PortalMainContent: React.FC = () => {
     portalMode,
     activeAdminTab,
     activeStudentTab,
-    isAdminAuthenticated
+    isAdminAuthenticated,
+    firebaseAdminEmail,
+    signInAdminWithGoogle,
+    showToast
   } = usePortal();
+
+  const [linkingTopBanner, setLinkingTopBanner] = useState(false);
+
+  const handleOneTimeDeviceLink = async () => {
+    if (linkingTopBanner) return;
+    setLinkingTopBanner(true);
+    try {
+      const res = await signInAdminWithGoogle();
+      if (!res.success && res.error) {
+        showToast(res.error, 'error');
+      }
+    } finally {
+      setLinkingTopBanner(false);
+    }
+  };
 
   // 1. Fullscreen Online Exam CBT mode (Zero Share UI / Modal)
   if (portalMode === 'taking_exam') {
@@ -313,21 +332,46 @@ const PortalMainContent: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-white flex flex-col md:flex-row overflow-x-hidden font-sans">
+    <div className="min-h-screen bg-[#F8FAFC] flex flex-col md:flex-row overflow-x-hidden font-sans">
       <Sidebar />
 
-      <main className="flex-1 overflow-y-auto bg-white p-3.5 sm:p-6 lg:p-8 w-full max-w-full flex flex-col">
-        <div className="max-w-7xl mx-auto w-full flex-1">
-          {portalMode === 'admin' ? renderAdminView() : renderStudentView()}
-        </div>
-        <footer className="max-w-7xl mx-auto w-full mt-10 pt-4 border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-2 text-[11px] text-slate-400">
-          <span>© 2026 Gyansai Maths IIT Center</span>
-          <span>
-            Project made by <strong className="font-semibold text-slate-600">Salar Media</strong> · Developer:{' '}
-            <strong className="font-semibold text-slate-600">Advait Padhye</strong>
-          </span>
-        </footer>
-      </main>
+      <div className="flex-1 flex flex-col min-w-0 bg-[#F8FAFC]">
+        {/* Top Full-Width One-Time Cloud Sync Linking Banner (Admin only when not yet linked) */}
+        {portalMode === 'admin' && isAdminAuthenticated && !firebaseAdminEmail && (
+          <div className="w-full bg-amber-50/90 border-b border-amber-200 px-4 sm:px-6 lg:px-8 py-3">
+            <div className="max-w-7xl mx-auto flex flex-col items-start gap-2.5">
+              <div className="flex items-start gap-2 text-xs text-amber-950 leading-relaxed">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <span>
+                  Cloud Sync requires one-time authorization to sync Students, Exams, Attempts, and Payments. Link{' '}
+                  <strong className="font-mono font-semibold">{ADMIN_EMAIL}</strong> once to permanently connect this device to the cloud.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleOneTimeDeviceLink}
+                disabled={linkingTopBanner}
+                className="px-4 py-1.5 bg-[#002FA7] hover:bg-blue-800 text-white text-xs font-semibold rounded-lg transition cursor-pointer whitespace-nowrap disabled:opacity-60"
+              >
+                {linkingTopBanner ? 'Linking This Device...' : 'Link This Device (One-Time)'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <main className="flex-1 overflow-y-auto p-3.5 sm:p-6 lg:p-8 w-full max-w-full flex flex-col">
+          <div className="max-w-7xl mx-auto w-full flex-1">
+            {portalMode === 'admin' ? renderAdminView() : renderStudentView()}
+          </div>
+          <footer className="max-w-7xl mx-auto w-full mt-10 pt-4 border-t border-slate-200/80 flex flex-col sm:flex-row items-center justify-between gap-2 text-[11px] text-slate-400">
+            <span>© 2026 Gyansai Maths IIT Center</span>
+            <span>
+              Project made by <strong className="font-semibold text-slate-600">Salar Media</strong> · Developer:{' '}
+              <strong className="font-semibold text-slate-600">Advait Padhye</strong>
+            </span>
+          </footer>
+        </main>
+      </div>
 
       {/* Global Modals */}
       {isAdminAuthenticated && portalMode === 'admin' && (
