@@ -793,3 +793,254 @@ export async function supabaseFetchAdminState(): Promise<{
     workspace: {}
   };
 }
+
+export interface CloudStorageFile {
+  id: string;
+  name: string;
+  folder: string;
+  category: 'Images' | 'Documents' | 'Media' | 'Archives' | string;
+  mimeType: string;
+  sizeBytes: number;
+  storageBucket: string;
+  objectPath: string;
+  publicUrl: string;
+  uploadedBy?: string;
+  createdAt: string;
+  isLocalOnly?: boolean;
+}
+
+export interface CloudStorageOverview {
+  quotaGb: number;
+  quotaBytes: number;
+  appliedUsedGb?: number;
+  vaultLabel?: string;
+  maxFileMb?: number;
+  usedBytes: number;
+  vaultBytes: number;
+  examImagesBytes: number;
+  examImagesCount: number;
+  bucketName: string;
+  tableReady: boolean;
+  files: CloudStorageFile[];
+}
+
+export async function supabaseFetchStorageOverview(): Promise<CloudStorageOverview | null> {
+  try {
+    const headers = await getAdminAuthHeaders();
+    const res = await fetch('/api/cloud-sync?action=storage-overview', {
+      method: 'GET',
+      credentials: 'include',
+      headers
+    });
+    if (!res.ok) return null;
+    const json = await parseApiJson(res);
+    if (!json || !json.success || !json.data) return null;
+    return json.data as CloudStorageOverview;
+  } catch {
+    return null;
+  }
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(new Error('Failed to read file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function supabaseUploadVaultFile(
+  file: File,
+  folder: string,
+  onProgress?: (pct: number) => void
+): Promise<{ success: boolean; file?: CloudStorageFile; error?: string }> {
+  try {
+    const headers = await getAdminAuthHeaders();
+    const mimeType = (file.type || 'application/octet-stream').toLowerCase();
+    onProgress?.(10);
+
+    // 1. Request server-signed direct upload URL (bypasses Vercel 4.5 MB payload cap for large PDFs/videos up to 500 MB)
+    const signRes = await fetch('/api/cloud-sync', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({
+        action: 'storage-sign-upload',
+        fileName: file.name,
+        folder,
+        mimeType,
+        sizeBytes: file.size
+      })
+    });
+    const signJson = await parseApiJson(signRes);
+
+    if (signRes.ok && signJson.success && signJson.signedUploadUrl) {
+      onProgress?.(35);
+      // Upload directly to Supabase Storage signed upload URL via PUT
+      const putHeaders: Record<string, string> = {
+        'Content-Type': mimeType,
+        'x-upsert': 'true'
+      };
+      if (signJson.token) {
+        putHeaders['Authorization'] = `Bearer ${signJson.token}`;
+      }
+      const uploadRes = await fetch(signJson.signedUploadUrl, {
+        method: 'PUT',
+        headers: putHeaders,
+        body: file
+      });
+
+      if (uploadRes.ok) {
+        onProgress?.(80);
+        const regRes = await fetch('/api/cloud-sync', {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: JSON.stringify({
+            action: 'storage-register-file',
+            fileId: signJson.fileId,
+            fileName: file.name,
+            folder,
+            mimeType,
+            sizeBytes: file.size,
+            objectPath: signJson.objectPath
+          })
+        });
+        const regJson = await parseApiJson(regRes);
+        onProgress?.(100);
+        if (regRes.ok && regJson.success && regJson.file) {
+          return { success: true, file: regJson.file as CloudStorageFile };
+        }
+        return {
+          success: true,
+          file: {
+            id: signJson.fileId,
+            name: signJson.displayName || file.name,
+            folder: signJson.folder || folder,
+            category: signJson.category || 'Documents',
+            mimeType,
+            sizeBytes: file.size,
+            storageBucket: signJson.bucketName || 'admin-vault',
+            objectPath: signJson.objectPath,
+            publicUrl: signJson.publicUrl,
+            createdAt: new Date().toISOString()
+          }
+        };
+      }
+    }
+
+    // 2. Fallback for small files <= 3 MB via server proxy
+    if (file.size <= 3 * 1024 * 1024) {
+      onProgress?.(45);
+      const dataUrl = await readFileAsBase64(file);
+      const directRes = await fetch('/api/cloud-sync', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({
+          action: 'storage-upload-small',
+          fileName: file.name,
+          folder,
+          mimeType,
+          base64Data: dataUrl
+        })
+      });
+      const directJson = await parseApiJson(directRes);
+      onProgress?.(100);
+      if (directRes.ok && directJson.success && directJson.file) {
+        return { success: true, file: directJson.file as CloudStorageFile };
+      }
+      return {
+        success: false,
+        error: extractErrorText(directJson.error || signJson.error, `Upload failed (${directRes.status})`)
+      };
+    }
+
+    return {
+      success: false,
+      error: extractErrorText(signJson.error, 'Could not upload file to Cloud Storage. Re-run supabase-schema.sql.')
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error while uploading file.' };
+  }
+}
+
+export async function supabaseDeleteVaultFile(fileId: string): Promise<{ success: boolean; error?: string }> {
+  try {
+    const headers = await getAdminAuthHeaders();
+    const res = await fetch('/api/cloud-sync', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({ action: 'storage-delete', fileId })
+    });
+    const json = await parseApiJson(res);
+    if (!res.ok || !json.success) {
+      return { success: false, error: extractErrorText(json.error, `Delete failed (${res.status})`) };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to delete file.' };
+  }
+}
+
+export async function supabaseUpdateStorageConfig(config: {
+  quotaGb: number;
+  appliedUsedGb?: number;
+  vaultLabel?: string;
+  maxFileMb?: number;
+}): Promise<{ success: boolean; error?: string }> {
+  try {
+    const headers = await getAdminAuthHeaders();
+    const res = await fetch('/api/cloud-sync', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({
+        action: 'storage-update-config',
+        quotaGb: config.quotaGb,
+        appliedUsedGb: Number.isFinite(Number(config.appliedUsedGb)) ? Number(config.appliedUsedGb) : 0,
+        vaultLabel: config.vaultLabel || '',
+        maxFileMb: config.maxFileMb || 500
+      })
+    });
+    const json = await parseApiJson(res);
+    if (!res.ok || !json.success) {
+      return { success: false, error: extractErrorText(json.error, `Update failed (${res.status})`) };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to update storage settings.' };
+  }
+}
+
+export async function supabaseRenameVaultFile(
+  fileId: string,
+  fileName: string,
+  folder: string
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const headers = await getAdminAuthHeaders();
+    const res = await fetch('/api/cloud-sync', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({
+        action: 'storage-rename-file',
+        fileId,
+        fileName,
+        folder
+      })
+    });
+    const json = await parseApiJson(res);
+    if (!res.ok || !json.success) {
+      return { success: false, error: extractErrorText(json.error, `Rename failed (${res.status})`) };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to rename file.' };
+  }
+}
+
+

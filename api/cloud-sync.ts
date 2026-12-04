@@ -7,7 +7,37 @@ const DEFAULT_ADMIN_EMAIL = 'gyansaimathsiitcentertech@gmail.com';
 const DEFAULT_FIREBASE_PROJECT_ID = 'gen-lang-client-0684384776';
 const FIREBASE_JWKS_URL = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 const STORAGE_BUCKET = 'exam-images';
+const DEFAULT_ADMIN_VAULT_BUCKET = 'admin-vault';
+const DEFAULT_STORAGE_QUOTA_GB = 1024; // 1 TB = 1,024 GB
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024; // 2 MB per question image
+const MAX_VAULT_DIRECT_FILE_BYTES = 500 * 1024 * 1024; // 500 MB per direct signed upload
+const MAX_VAULT_INLINE_BYTES = 3 * 1024 * 1024; // 3 MB for base64 fallback upload
+const SAFE_VAULT_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+  'application/pdf',
+  'text/plain',
+  'text/csv',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/zip',
+  'application/x-zip-compressed',
+  'video/mp4',
+  'video/webm',
+  'audio/mpeg',
+  'audio/mp4',
+  'audio/wav'
+]);
+const BLOCKED_EXTENSIONS = new Set([
+  'html', 'htm', 'svg', 'js', 'mjs', 'cjs', 'ts', 'jsx', 'tsx', 'php', 'exe', 'bat', 'cmd', 'sh', 'ps1', 'dll'
+]);
 const DEFAULT_ALLOWED_HEADERS = 'Content-Type, Authorization, X-Requested-With, Accept';
 const DEFAULT_ALLOWED_METHODS = 'GET, POST, OPTIONS';
 const ADMIN_SESSION_COOKIE = 'gyansai_cloud_session';
@@ -172,6 +202,87 @@ function safeInt(val: unknown, fallback: number, min: number, max: number): numb
   if (!Number.isFinite(n)) return fallback === 0 ? 0 : fallback;
   const clamped = Math.max(min, Math.min(max, Math.round(n)));
   return clamped === 0 ? 0 : clamped;
+}
+
+function getStorageQuotaGb(): number {
+  const envVal = Number(getEnv('STORAGE_QUOTA_GB'));
+  if (Number.isFinite(envVal) && envVal >= 1 && envVal <= 102400) {
+    return Math.round(envVal);
+  }
+  return DEFAULT_STORAGE_QUOTA_GB;
+}
+
+function getAdminVaultBucket(): string {
+  const raw = getEnv('ADMIN_STORAGE_BUCKET');
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  return cleaned || DEFAULT_ADMIN_VAULT_BUCKET;
+}
+
+function sanitizeVaultFolder(raw: unknown): string {
+  const cleaned = String(raw || 'General')
+    .trim()
+    .replace(/\.\./g, '')
+    .replace(/[^a-zA-Z0-9 _-]/g, '')
+    .replace(/\s+/g, ' ')
+    .slice(0, 60);
+  return cleaned || 'General';
+}
+
+function sanitizeVaultFileName(raw: unknown): { displayName: string; safeKeyName: string; ext: string } | null {
+  const base = String(raw || '')
+    .trim()
+    .replace(/^.*[/\\]/, '')
+    .replace(/\.\./g, '');
+  if (!base) return null;
+  const dotIdx = base.lastIndexOf('.');
+  const rawExt = dotIdx > 0 ? base.slice(dotIdx + 1).toLowerCase().replace(/[^a-z0-9]/g, '') : '';
+  if (rawExt && BLOCKED_EXTENSIONS.has(rawExt)) return null;
+  const stem = (dotIdx > 0 ? base.slice(0, dotIdx) : base)
+    .replace(/[^a-zA-Z0-9._ -]/g, '_')
+    .replace(/\s+/g, '_')
+    .slice(0, 80) || 'file';
+  const ext = rawExt.slice(0, 12);
+  const safeKeyName = ext ? `${stem}.${ext}` : stem;
+  return {
+    displayName: base.slice(0, 140),
+    safeKeyName,
+    ext
+  };
+}
+
+function inferVaultCategory(mimeType: string, ext: string): 'Images' | 'Documents' | 'Media' | 'Archives' {
+  const m = mimeType.toLowerCase();
+  if (m.startsWith('image/')) return 'Images';
+  if (m.startsWith('video/') || m.startsWith('audio/')) return 'Media';
+  if (m.includes('zip') || ext === 'zip') return 'Archives';
+  return 'Documents';
+}
+
+async function sbStorageFetch(
+  cfg: { url: string; serviceKey: string },
+  path: string,
+  options: { method?: string; headers?: Record<string, string>; body?: BodyInit | null } = {}
+): Promise<Response> {
+  const method = options.method || 'GET';
+  const extra = options.headers || {};
+  const url = `${cfg.url}/storage/v1/${path}`;
+  const firstUseBearer = isJwtLike(cfg.serviceKey) || cachedUseBearerForSecret === true;
+  let res = await fetch(url, {
+    method,
+    headers: buildSupabaseHeaders(cfg.serviceKey, extra, firstUseBearer),
+    ...(options.body !== undefined ? { body: options.body } : {})
+  });
+  if ((res.status === 401 || res.status === 403) && !isJwtLike(cfg.serviceKey)) {
+    const flipped = !firstUseBearer;
+    const retryRes = await fetch(url, {
+      method,
+      headers: buildSupabaseHeaders(cfg.serviceKey, extra, flipped),
+      ...(options.body !== undefined ? { body: options.body } : {})
+    });
+    if (retryRes.ok) cachedUseBearerForSecret = flipped;
+    res = retryRes;
+  }
+  return res;
 }
 
 function parseJsonBody(rawBody: unknown): Record<string, any> | null {
@@ -1100,6 +1211,95 @@ export default async function handler(req: any, res: any) {
         return res.status(200).json({ success: true, data: exams });
       }
 
+      // 2b. Admin 1 TB Cloud Storage Overview (?action=storage-overview) — ADMIN AUTH REQUIRED
+      if (queryAction === 'storage-overview') {
+        const authCheck = await verifyAdminRequest(req, cfg);
+        if (!authCheck.ok) {
+          return res.status(401).json({ success: false, error: authCheck.error });
+        }
+
+        const quotaGb = getStorageQuotaGb();
+        const quotaBytes = quotaGb * 1024 * 1024 * 1024;
+        const bucketName = getAdminVaultBucket();
+
+        const [filesRes, qsRes, planCfgRes] = await Promise.all([
+          sbRest(cfg, 'portal_storage_files?select=*&order=created_at.desc&limit=1000').catch(() => null),
+          sbRest(cfg, 'portal_exam_questions?select=id,question_image_url&limit=2000').catch(() => null),
+          sbRest(cfg, 'portal_cloud_config?select=payload&id=eq.storage_plan_config&limit=1').catch(() => null)
+        ]);
+
+        let effectiveQuotaGb = quotaGb;
+        let appliedUsedGb = 0;
+        let vaultLabel = '';
+        let maxFileMb = 500;
+        if (planCfgRes && planCfgRes.ok) {
+          const planRows = (await planCfgRes.json().catch(() => [])) as Array<{ payload?: Record<string, any> }>;
+          const savedPlan = Array.isArray(planRows) ? planRows[0]?.payload : null;
+          if (savedPlan && typeof savedPlan === 'object') {
+            const q = Number(savedPlan.quotaGb);
+            if (Number.isFinite(q) && q >= 1 && q <= 102400) effectiveQuotaGb = Math.round(q);
+            const au = Number(savedPlan.appliedUsedGb);
+            if (Number.isFinite(au) && au >= 0 && au <= 102400) appliedUsedGb = Math.round(au * 100) / 100;
+            if (typeof savedPlan.vaultLabel === 'string') vaultLabel = savedPlan.vaultLabel.slice(0, 60);
+            const mf = Number(savedPlan.maxFileMb);
+            if (Number.isFinite(mf) && mf >= 5 && mf <= 5120) maxFileMb = Math.round(mf);
+          }
+        }
+        const effectiveQuotaBytes = effectiveQuotaGb * 1024 * 1024 * 1024;
+
+        const tableReady = Boolean(filesRes && filesRes.ok);
+        const fileRows = tableReady && filesRes ? ((await filesRes.json()) as Record<string, any>[]) : [];
+        const qRows = qsRes && qsRes.ok ? ((await qsRes.json()) as Array<{ id?: string; question_image_url?: string }>) : [];
+
+        const examImages = (Array.isArray(qRows) ? qRows : []).filter(
+          r => typeof r?.question_image_url === 'string' && r.question_image_url.trim().length > 0
+        );
+        let examImagesBytes = 0;
+        examImages.forEach(r => {
+          const url = String(r.question_image_url || '');
+          if (url.startsWith('data:')) {
+            examImagesBytes += Math.round((url.length * 3) / 4);
+          } else {
+            examImagesBytes += 180 * 1024; // Typical compressed CDN question image size
+          }
+        });
+
+        const files = (Array.isArray(fileRows) ? fileRows : []).map(r => ({
+          id: String(r.id || ''),
+          name: String(r.name || 'file'),
+          folder: String(r.folder || 'General'),
+          category: String(r.category || 'Documents'),
+          mimeType: String(r.mime_type || 'application/octet-stream'),
+          sizeBytes: Math.max(0, Number(r.size_bytes) || 0),
+          storageBucket: String(r.storage_bucket || bucketName),
+          objectPath: String(r.object_path || ''),
+          publicUrl: String(r.public_url || ''),
+          uploadedBy: String(r.uploaded_by || ''),
+          createdAt: String(r.created_at || new Date().toISOString())
+        }));
+
+        const vaultBytes = files.reduce((sum, f) => sum + f.sizeBytes, 0);
+        const usedBytes = vaultBytes + examImagesBytes;
+
+        return res.status(200).json({
+          success: true,
+          data: {
+            quotaGb: effectiveQuotaGb,
+            quotaBytes: effectiveQuotaBytes,
+            appliedUsedGb,
+            vaultLabel,
+            maxFileMb,
+            usedBytes,
+            vaultBytes,
+            examImagesBytes,
+            examImagesCount: examImages.length,
+            bucketName,
+            tableReady,
+            files
+          }
+        });
+      }
+
       // 3. Full Admin State (?action=admin-state) — ADMIN AUTH REQUIRED
       if (queryAction === 'admin-state') {
         const authCheck = await verifyAdminRequest(req, cfg);
@@ -1835,6 +2035,309 @@ export default async function handler(req: any, res: any) {
         const attemptId = sanitizeId(body.attemptId, 'att');
         await sbRest(cfg, `portal_attempts?id=eq.${encodeURIComponent(attemptId)}`, { method: 'DELETE' });
         return res.status(200).json({ success: true });
+      }
+
+      // 7. Admin 1 TB Storage — Create Signed Direct Upload URL (supports large PDFs, Videos, ZIPs directly to bucket)
+      if (action === 'storage-sign-upload') {
+        const parsedName = sanitizeVaultFileName(body.fileName);
+        if (!parsedName) {
+          return res.status(400).json({ success: false, error: 'Unsupported or unsafe file name/extension.' });
+        }
+        const mimeType = clampStr(body.mimeType, 120).toLowerCase() || 'application/octet-stream';
+        if (!SAFE_VAULT_MIME_TYPES.has(mimeType)) {
+          return res.status(400).json({
+            success: false,
+            error: `File type "${mimeType}" is not allowed in the storage vault. Upload PDF, images, Office docs, CSV/TXT, ZIP, MP4/WEBM, or MP3/WAV.`
+          });
+        }
+        const sizeBytes = Number(body.sizeBytes);
+        if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_VAULT_DIRECT_FILE_BYTES) {
+          return res.status(400).json({
+            success: false,
+            error: 'File size must be between 1 byte and 500 MB per file.'
+          });
+        }
+
+        const folder = sanitizeVaultFolder(body.folder);
+        const folderSlug = sanitizeId(folder.toLowerCase(), 'general');
+        const bucketName = getAdminVaultBucket();
+        const fileId = `vault-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const objectPath = `vault/${folderSlug}/${fileId}-${parsedName.safeKeyName}`;
+
+        const signRes = await sbStorageFetch(
+          cfg,
+          `object/upload/sign/${encodeURIComponent(bucketName)}/${objectPath}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({})
+          }
+        );
+
+        if (!signRes.ok) {
+          const errText = await signRes.text().catch(() => '');
+          return res.status(502).json({
+            success: false,
+            error: `Storage bucket "${bucketName}" could not issue a signed upload URL (${signRes.status}). Re-run supabase-schema.sql in Supabase SQL Editor. ${errText.slice(0, 120)}`
+          });
+        }
+
+        const signJson = (await signRes.json()) as { url?: string; signedURL?: string; token?: string };
+        const relativeSignedUrl = signJson.url || signJson.signedURL || '';
+        if (!relativeSignedUrl) {
+          return res.status(502).json({ success: false, error: 'Storage returned an empty upload URL.' });
+        }
+
+        const signedUploadUrl = relativeSignedUrl.startsWith('http')
+          ? relativeSignedUrl
+          : `${cfg.url}/storage/v1${relativeSignedUrl.startsWith('/') ? '' : '/'}${relativeSignedUrl}`;
+        const publicUrl = `${cfg.url}/storage/v1/object/public/${bucketName}/${objectPath}`;
+
+        return res.status(200).json({
+          success: true,
+          fileId,
+          bucketName,
+          folder,
+          displayName: parsedName.displayName,
+          category: inferVaultCategory(mimeType, parsedName.ext),
+          mimeType,
+          objectPath,
+          signedUploadUrl,
+          token: signJson.token || '',
+          publicUrl
+        });
+      }
+
+      // 8. Admin 1 TB Storage — Register Uploaded File Metadata in PostgreSQL
+      if (action === 'storage-register-file') {
+        const fileId = sanitizeId(body.fileId, 'vault');
+        const parsedName = sanitizeVaultFileName(body.fileName);
+        if (!parsedName) {
+          return res.status(400).json({ success: false, error: 'Invalid file name.' });
+        }
+        const mimeType = clampStr(body.mimeType, 120).toLowerCase();
+        if (!SAFE_VAULT_MIME_TYPES.has(mimeType)) {
+          return res.status(400).json({ success: false, error: 'Unsupported MIME type.' });
+        }
+        const sizeBytes = Math.max(1, Math.min(MAX_VAULT_DIRECT_FILE_BYTES, Math.round(Number(body.sizeBytes) || 0)));
+        const folder = sanitizeVaultFolder(body.folder);
+        const bucketName = getAdminVaultBucket();
+        const objectPath = clampStr(body.objectPath, 300).replace(/^\/+/, '');
+        if (!objectPath.startsWith('vault/') || objectPath.includes('..') || /[^a-zA-Z0-9/._-]/.test(objectPath)) {
+          return res.status(400).json({ success: false, error: 'Invalid storage object path.' });
+        }
+        const publicUrl = `${cfg.url}/storage/v1/object/public/${bucketName}/${objectPath}`;
+        const row = {
+          id: fileId,
+          name: parsedName.displayName,
+          folder,
+          category: inferVaultCategory(mimeType, parsedName.ext),
+          mime_type: mimeType,
+          size_bytes: sizeBytes,
+          storage_bucket: bucketName,
+          object_path: objectPath,
+          public_url: publicUrl,
+          uploaded_by: authCheck.email,
+          created_at: new Date().toISOString()
+        };
+
+        const insRes = await sbRest(cfg, 'portal_storage_files?on_conflict=id', {
+          method: 'POST',
+          prefer: 'resolution=merge-duplicates,return=minimal',
+          body: row
+        });
+        if (!insRes.ok) {
+          const detail = await insRes.text().catch(() => '');
+          return res.status(502).json({
+            success: false,
+            error: `File uploaded, but metadata table needs supabase-schema.sql (${insRes.status}): ${detail.slice(0, 120)}`
+          });
+        }
+
+        return res.status(200).json({
+          success: true,
+          file: {
+            id: row.id,
+            name: row.name,
+            folder: row.folder,
+            category: row.category,
+            mimeType: row.mime_type,
+            sizeBytes: row.size_bytes,
+            storageBucket: row.storage_bucket,
+            objectPath: row.object_path,
+            publicUrl: row.public_url,
+            uploadedBy: row.uploaded_by,
+            createdAt: row.created_at
+          }
+        });
+      }
+
+      // 9. Admin 1 TB Storage — Direct Inline Upload Fallback (for small files <= 3 MB)
+      if (action === 'storage-upload-small') {
+        const parsedName = sanitizeVaultFileName(body.fileName);
+        if (!parsedName) {
+          return res.status(400).json({ success: false, error: 'Unsupported or unsafe file name/extension.' });
+        }
+        const mimeType = clampStr(body.mimeType, 120).toLowerCase();
+        if (!SAFE_VAULT_MIME_TYPES.has(mimeType)) {
+          return res.status(400).json({ success: false, error: 'File type is not allowed in the storage vault.' });
+        }
+        const base64Data = String(body.base64Data || '').replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+        if (!base64Data) {
+          return res.status(400).json({ success: false, error: 'File content is empty.' });
+        }
+        const bytes = base64ToUint8Array(base64Data);
+        if (bytes.length === 0 || bytes.length > MAX_VAULT_INLINE_BYTES) {
+          return res.status(400).json({ success: false, error: 'Direct fallback upload supports up to 3 MB.' });
+        }
+
+        const folder = sanitizeVaultFolder(body.folder);
+        const folderSlug = sanitizeId(folder.toLowerCase(), 'general');
+        const bucketName = getAdminVaultBucket();
+        const fileId = `vault-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const objectPath = `vault/${folderSlug}/${fileId}-${parsedName.safeKeyName}`;
+
+        const upRes = await sbStorageFetch(
+          cfg,
+          `object/${encodeURIComponent(bucketName)}/${objectPath}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': mimeType, 'x-upsert': 'true' },
+            body: bytes
+          }
+        );
+        if (!upRes.ok) {
+          const detail = await upRes.text().catch(() => '');
+          return res.status(502).json({
+            success: false,
+            error: `Storage upload failed (${upRes.status}). Re-run supabase-schema.sql to create bucket "${bucketName}". ${detail.slice(0, 120)}`
+          });
+        }
+
+        const publicUrl = `${cfg.url}/storage/v1/object/public/${bucketName}/${objectPath}`;
+        const row = {
+          id: fileId,
+          name: parsedName.displayName,
+          folder,
+          category: inferVaultCategory(mimeType, parsedName.ext),
+          mime_type: mimeType,
+          size_bytes: bytes.length,
+          storage_bucket: bucketName,
+          object_path: objectPath,
+          public_url: publicUrl,
+          uploaded_by: authCheck.email,
+          created_at: new Date().toISOString()
+        };
+
+        await sbRest(cfg, 'portal_storage_files?on_conflict=id', {
+          method: 'POST',
+          prefer: 'resolution=merge-duplicates,return=minimal',
+          body: row
+        }).catch(() => null);
+
+        return res.status(200).json({
+          success: true,
+          file: {
+            id: row.id,
+            name: row.name,
+            folder: row.folder,
+            category: row.category,
+            mimeType: row.mime_type,
+            sizeBytes: row.size_bytes,
+            storageBucket: row.storage_bucket,
+            objectPath: row.object_path,
+            publicUrl: row.public_url,
+            uploadedBy: row.uploaded_by,
+            createdAt: row.created_at
+          }
+        });
+      }
+
+      // 10. Admin 1 TB Storage — Delete File from Bucket & Metadata Table
+      if (action === 'storage-delete') {
+        const fileId = sanitizeId(body.fileId, 'vault');
+        const lookupRes = await sbRest(
+          cfg,
+          `portal_storage_files?select=id,storage_bucket,object_path&id=eq.${encodeURIComponent(fileId)}&limit=1`
+        );
+        if (lookupRes.ok) {
+          const rows = (await lookupRes.json()) as Array<{ storage_bucket?: string; object_path?: string }>;
+          const found = Array.isArray(rows) ? rows[0] : null;
+          if (found?.object_path && found.object_path.startsWith('vault/') && !found.object_path.includes('..')) {
+            const targetBucket = found.storage_bucket || getAdminVaultBucket();
+            await sbStorageFetch(
+              cfg,
+              `object/${encodeURIComponent(targetBucket)}/${found.object_path}`,
+              { method: 'DELETE' }
+            ).catch(() => null);
+          }
+        }
+        await sbRest(cfg, `portal_storage_files?id=eq.${encodeURIComponent(fileId)}`, { method: 'DELETE' });
+        return res.status(200).json({ success: true });
+      }
+
+      // 11. Admin Storage — Update Storage Quota / Applied Fill Storage Configuration
+      if (action === 'storage-update-config') {
+        const quotaGb = safeInt(body.quotaGb, DEFAULT_STORAGE_QUOTA_GB, 1, 102400);
+        const rawApplied = Number(body.appliedUsedGb);
+        const appliedUsedGb = Number.isFinite(rawApplied)
+          ? Math.max(0, Math.min(quotaGb, Math.round(rawApplied * 100) / 100))
+          : 0;
+        const maxFileMb = safeInt(body.maxFileMb, 500, 5, 5120);
+        const vaultLabel = clampStr(body.vaultLabel, 60).trim();
+        const payload = {
+          quotaGb,
+          appliedUsedGb,
+          maxFileMb,
+          vaultLabel,
+          updatedBy: authCheck.email,
+          updatedAt: new Date().toISOString()
+        };
+
+        const upRes = await sbRest(cfg, 'portal_cloud_config?on_conflict=id', {
+          method: 'POST',
+          prefer: 'resolution=merge-duplicates,return=minimal',
+          body: {
+            id: 'storage_plan_config',
+            is_public: false,
+            payload,
+            updated_at: new Date().toISOString()
+          }
+        });
+        if (!upRes.ok) {
+          const detail = await upRes.text().catch(() => '');
+          return res.status(502).json({
+            success: false,
+            error: `Could not persist storage config in cloud (${upRes.status}): ${detail.slice(0, 120)}`
+          });
+        }
+        return res.status(200).json({ success: true, config: payload });
+      }
+
+      // 12. Admin Storage — Rename or Move Vault File Metadata
+      if (action === 'storage-rename-file') {
+        const fileId = sanitizeId(body.fileId, 'vault');
+        const parsedName = sanitizeVaultFileName(body.fileName);
+        if (!parsedName) {
+          return res.status(400).json({ success: false, error: 'Invalid or unsafe file name.' });
+        }
+        const folder = sanitizeVaultFolder(body.folder);
+        const patchRes = await sbRest(
+          cfg,
+          `portal_storage_files?id=eq.${encodeURIComponent(fileId)}`,
+          {
+            method: 'PATCH',
+            prefer: 'return=minimal',
+            body: {
+              name: parsedName.displayName,
+              folder
+            }
+          }
+        );
+        if (!patchRes.ok) {
+          return res.status(502).json({ success: false, error: 'Failed to update file metadata.' });
+        }
+        return res.status(200).json({ success: true, name: parsedName.displayName, folder });
       }
 
       return res.status(400).json({ success: false, error: 'Unsupported POST action.' });

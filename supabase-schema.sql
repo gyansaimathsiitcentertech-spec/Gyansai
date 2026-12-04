@@ -123,6 +123,24 @@ create table if not exists public.portal_cloud_config (
   updated_at timestamptz not null default now()
 );
 
+-- 5c. Admin Cloud Storage Vault Metadata (1 TB quota tracking for PDFs, Notes, Question Papers, Media & Backups)
+create table if not exists public.portal_storage_files (
+  id text primary key,
+  name text not null,
+  folder text not null default 'General',
+  category text not null default 'Documents',
+  mime_type text not null default 'application/octet-stream',
+  size_bytes bigint not null default 0,
+  storage_bucket text not null default 'admin-vault',
+  object_path text not null,
+  public_url text not null default '',
+  uploaded_by text not null default '',
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_portal_storage_files_created
+  on public.portal_storage_files (created_at desc);
+
 -- 6. Enable Row Level Security (Deny direct anon table access; all access goes securely through /api/cloud-sync)
 alter table public.portal_folders enable row level security;
 alter table public.portal_exams enable row level security;
@@ -130,6 +148,7 @@ alter table public.portal_exam_questions enable row level security;
 alter table public.portal_registrations enable row level security;
 alter table public.portal_attempts enable row level security;
 alter table public.portal_cloud_config enable row level security;
+alter table public.portal_storage_files enable row level security;
 
 -- Explicitly grant server-side service_role access (required on newer Supabase Postgres projects for sb_secret_* keys)
 grant usage on schema public to service_role;
@@ -139,10 +158,11 @@ grant all on table
   public.portal_exam_questions,
   public.portal_registrations,
   public.portal_attempts,
-  public.portal_cloud_config
+  public.portal_cloud_config,
+  public.portal_storage_files
 to service_role;
 
--- 7. Create Public Storage Bucket for Exam Question Images (1 GB Free Tier, fast CDN delivery)
+-- 7. Create Public Storage Bucket for Exam Question Images
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values (
   'exam-images',
@@ -162,3 +182,36 @@ create policy "Public read exam-images"
   on storage.objects
   for select
   using (bucket_id = 'exam-images');
+
+-- 8. Create Admin Cloud Storage Vault Bucket (supports 1 TB storage tier on Supabase Pro/Enterprise)
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values (
+  'admin-vault',
+  'admin-vault',
+  true,
+  52428800,
+  array[
+    'image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif',
+    'application/pdf',
+    'text/plain', 'text/csv',
+    'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.ms-powerpoint',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    'application/zip', 'application/x-zip-compressed',
+    'video/mp4', 'video/webm',
+    'audio/mpeg', 'audio/mp4', 'audio/wav'
+  ]
+)
+on conflict (id) do update
+set public = true,
+    file_size_limit = 52428800;
+
+drop policy if exists "Public read admin-vault" on storage.objects;
+create policy "Public read admin-vault"
+  on storage.objects
+  for select
+  using (bucket_id = 'admin-vault');
+

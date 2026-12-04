@@ -39,6 +39,7 @@ import { PaymentsView } from './components/admin/PaymentsView';
 import { CoursesView } from './components/admin/CoursesView';
 import { TestSeriesView } from './components/admin/TestSeriesView';
 import { InstituteSettingsView } from './components/admin/InstituteSettingsView';
+import { CloudStorageView } from './components/admin/CloudStorageView';
 
 // Student Views
 import { StudentDashboard } from './components/student/StudentDashboard';
@@ -303,6 +304,8 @@ const PortalMainContent: React.FC = () => {
         return <CoursesView />;
       case 'Test Series':
         return <TestSeriesView />;
+      case 'Cloud Storage':
+        return <CloudStorageView />;
       case 'Settings':
       case 'Institute Settings':
         return <InstituteSettingsView />;

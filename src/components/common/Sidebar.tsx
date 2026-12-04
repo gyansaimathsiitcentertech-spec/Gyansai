@@ -21,7 +21,8 @@ import {
   Menu,
   X,
   ChevronRight,
-  Link2
+  Link2,
+  HardDrive
 } from 'lucide-react';
 import { InstituteLogo } from './InstituteLogo';
 import { copyTextToClipboard } from '../../utils/examShare';
@@ -81,6 +82,7 @@ export const Sidebar: React.FC = () => {
     { id: 'Payments', label: 'Payments', icon: CreditCard },
     { id: 'Courses', label: 'Courses', icon: BookMarked },
     { id: 'Test Series', label: 'Test Series', icon: Award },
+    { id: 'Cloud Storage', label: 'Cloud Storage', icon: HardDrive },
     { id: 'Settings', label: 'Settings', icon: Settings }
   ];
 
