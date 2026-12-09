@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { usePortal } from '../../context/PortalContext';
 import {
   HardDrive,
@@ -122,18 +122,33 @@ export const CloudStorageView: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(true);
   const [lastUpdated, setLastUpdated] = useState<string>(() => new Date().toLocaleTimeString());
 
-  // Hidden Storage Config Editor (no visible edit pen button — opens via double-click on capacity/fill readout or Ctrl+Shift+E)
+  // Hidden Storage Config Editor (no visible edit pen button — opens via 3 quick taps on mobile, double-click on desktop, or Ctrl+Shift+E)
   const [storageEditorOpen, setStorageEditorOpen] = useState<boolean>(false);
   const [editQuotaInput, setEditQuotaInput] = useState<string>(String(initialCfg.quotaGb));
   const [editAppliedGbInput, setEditAppliedGbInput] = useState<string>(String(initialCfg.appliedUsedGb));
   const [editVaultLabelInput, setEditVaultLabelInput] = useState<string>(initialCfg.vaultLabel);
   const [savingStorageCfg, setSavingStorageCfg] = useState<boolean>(false);
+  const secretTapRef = useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
 
   const openHiddenStorageEditor = () => {
     setEditQuotaInput(String(quotaGb));
     setEditAppliedGbInput(String(appliedUsedGb));
     setEditVaultLabelInput(vaultLabel);
     setStorageEditorOpen(true);
+  };
+
+  const handleSecretTap = () => {
+    const now = Date.now();
+    if (now - secretTapRef.current.lastAt > 900) {
+      secretTapRef.current = { count: 1, lastAt: now };
+      return;
+    }
+    const nextCount = secretTapRef.current.count + 1;
+    secretTapRef.current = { count: nextCount, lastAt: now };
+    if (nextCount >= 3) {
+      secretTapRef.current = { count: 0, lastAt: 0 };
+      openHiddenStorageEditor();
+    }
   };
 
   useEffect(() => {
@@ -468,8 +483,9 @@ export const CloudStorageView: React.FC = () => {
               Storage Used
             </h1>
             <span
+              onClick={handleSecretTap}
               onDoubleClick={openHiddenStorageEditor}
-              className="text-xs font-mono font-semibold text-[#002FA7] select-none"
+              className="text-xs font-mono font-semibold text-[#002FA7] select-none touch-manipulation"
             >
               {effectivePlanHeading}
             </span>
@@ -506,8 +522,9 @@ export const CloudStorageView: React.FC = () => {
               <span>Allocated Storage Capacity</span>
             </div>
             <div
+              onClick={handleSecretTap}
               onDoubleClick={openHiddenStorageEditor}
-              className="flex flex-wrap items-baseline gap-2 font-mono tabular-nums select-none"
+              className="flex flex-wrap items-baseline gap-2 font-mono tabular-nums select-none touch-manipulation"
             >
               <span className="text-3xl sm:text-4xl font-bold text-slate-900 tracking-tight">
                 {formatBytes(storageStats.totalUsedBytes)}
@@ -519,8 +536,9 @@ export const CloudStorageView: React.FC = () => {
           </div>
 
           <div
+            onClick={handleSecretTap}
             onDoubleClick={openHiddenStorageEditor}
-            className="text-left sm:text-right font-mono tabular-nums space-y-0.5 select-none"
+            className="text-left sm:text-right font-mono tabular-nums space-y-0.5 select-none touch-manipulation"
           >
             <div className="text-base font-bold text-emerald-700">
               {formatBytes(storageStats.freeBytes)} available
@@ -651,17 +669,17 @@ export const CloudStorageView: React.FC = () => {
         </div>
       </section>
 
-      {/* Hidden Storage Capacity & Fill Editor Modal (opened via double-click or Ctrl+Shift+E) */}
+      {/* Hidden Storage Capacity & Fill Editor Modal (opened via 3 quick taps on mobile, double-click, or Ctrl+Shift+E) */}
       {storageEditorOpen && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
           onClick={() => !savingStorageCfg && setStorageEditorOpen(false)}
         >
           <div
-            className="bg-white rounded-xl max-w-md w-full overflow-hidden shadow-2xl border border-slate-200"
+            className="bg-white rounded-xl max-w-md w-full overflow-hidden shadow-2xl border border-slate-200 max-h-[90dvh] flex flex-col"
             onClick={e => e.stopPropagation()}
           >
-            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+            <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-slate-100 flex items-center justify-between shrink-0">
               <div>
                 <h3 className="text-sm font-bold text-slate-900">Edit Storage Usage &amp; Capacity</h3>
                 <p className="text-[11px] text-slate-500 mt-0.5">
@@ -671,13 +689,13 @@ export const CloudStorageView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setStorageEditorOpen(false)}
-                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer touch-manipulation"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleApplyStorageConfig} className="p-5 space-y-4">
+            <form onSubmit={handleApplyStorageConfig} className="p-4 sm:p-5 space-y-4 overflow-y-auto">
               {/* Total Capacity */}
               <div className="space-y-1.5">
                 <label className="text-xs font-semibold text-slate-700 block">
@@ -696,7 +714,7 @@ export const CloudStorageView: React.FC = () => {
                       key={preset.gb}
                       type="button"
                       onClick={() => setEditQuotaInput(String(preset.gb))}
-                      className={`px-2.5 py-1.5 rounded-lg text-xs font-mono font-semibold border cursor-pointer transition ${
+                      className={`px-2.5 py-2 rounded-lg text-xs font-mono font-semibold border cursor-pointer transition touch-manipulation ${
                         Number(editQuotaInput) === preset.gb
                           ? 'bg-[#002FA7] text-white border-[#002FA7]'
                           : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
@@ -712,7 +730,7 @@ export const CloudStorageView: React.FC = () => {
                   max={102400}
                   value={editQuotaInput}
                   onChange={e => setEditQuotaInput(e.target.value)}
-                  className="w-full mt-1.5 px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono text-slate-900 focus:outline-none focus:border-[#002FA7]"
+                  className="w-full mt-1.5 px-3 py-2 bg-white border border-slate-200 rounded-lg text-base sm:text-xs font-mono text-slate-900 focus:outline-none focus:border-[#002FA7]"
                   placeholder="1024 GB = 1 TB"
                 />
               </div>
@@ -735,7 +753,7 @@ export const CloudStorageView: React.FC = () => {
                       key={preset.gb}
                       type="button"
                       onClick={() => setEditAppliedGbInput(String(preset.gb))}
-                      className={`px-2.5 py-1.5 rounded-lg text-xs font-mono font-semibold border cursor-pointer transition ${
+                      className={`px-2.5 py-2 rounded-lg text-xs font-mono font-semibold border cursor-pointer transition touch-manipulation ${
                         Number(editAppliedGbInput) === preset.gb
                           ? 'bg-[#002FA7] text-white border-[#002FA7]'
                           : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
@@ -752,7 +770,7 @@ export const CloudStorageView: React.FC = () => {
                   step="0.01"
                   value={editAppliedGbInput}
                   onChange={e => setEditAppliedGbInput(e.target.value)}
-                  className="w-full mt-1.5 px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono text-slate-900 focus:outline-none focus:border-[#002FA7]"
+                  className="w-full mt-1.5 px-3 py-2 bg-white border border-slate-200 rounded-lg text-base sm:text-xs font-mono text-slate-900 focus:outline-none focus:border-[#002FA7]"
                   placeholder="e.g. 0 or 125.5"
                 />
                 <p className="text-[11px] text-slate-500">
@@ -771,7 +789,7 @@ export const CloudStorageView: React.FC = () => {
                   value={editVaultLabelInput}
                   onChange={e => setEditVaultLabelInput(e.target.value)}
                   placeholder="e.g. 1 TB Cloud Storage"
-                  className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-[#002FA7]"
+                  className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-base sm:text-xs text-slate-900 focus:outline-none focus:border-[#002FA7]"
                 />
               </div>
 
@@ -785,7 +803,7 @@ export const CloudStorageView: React.FC = () => {
                       window.dispatchEvent(new CustomEvent('gyansai-open-website-lock-modal'));
                     } catch {}
                   }}
-                  className="px-3 py-2 bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 rounded-lg text-xs font-semibold cursor-pointer"
+                  className="px-3 py-2 bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 rounded-lg text-xs font-semibold cursor-pointer touch-manipulation"
                 >
                   Website Lock...
                 </button>
@@ -795,14 +813,14 @@ export const CloudStorageView: React.FC = () => {
                     type="button"
                     onClick={() => setStorageEditorOpen(false)}
                     disabled={savingStorageCfg}
-                    className="px-3.5 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
+                    className="px-3.5 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer touch-manipulation"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
                     disabled={savingStorageCfg}
-                    className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 text-white rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-60"
+                    className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 text-white rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-60 touch-manipulation"
                   >
                     {savingStorageCfg ? 'Applying...' : 'Apply Storage'}
                   </button>

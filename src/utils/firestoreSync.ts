@@ -15,6 +15,7 @@ import {
 import {
   collection as realtimeCollection,
   doc as realtimeDoc,
+  getDoc as realtimeGetDoc,
   query as realtimeQuery,
   where as realtimeWhere,
   onSnapshot
@@ -756,6 +757,9 @@ function docToQuestion(data: Record<string, any>): Question {
 
 export async function fetchAllPublicExamsFromFirestore(): Promise<Exam[]> {
   try {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return [];
+    }
     if (await isSupabaseCloudEnabled()) {
       return await supabaseFetchPublicExams();
     }
@@ -998,7 +1002,8 @@ export type PortalCatalogId =
   | 'batches'
   | 'study_materials'
   | 'notifications'
-  | 'teachers_public';
+  | 'teachers_public'
+  | 'portal_lock';
 
 export type AdminWorkspaceId =
   | 'students'
@@ -1634,4 +1639,121 @@ export async function fetchStorageConfigFromFirestore(): Promise<FirestoreStorag
     return null;
   }
 }
+
+export interface FirestorePortalLockRecord {
+  locked: boolean;
+  lockRevision: number;
+  title: string;
+  message: string;
+  supportContact: string;
+  storageUsedLabel: string;
+  updatedAt: number;
+}
+
+export async function syncPortalLockToFirestore(
+  state: FirestorePortalLockRecord,
+  unlockKeyHash?: string
+): Promise<boolean> {
+  if (!isVerifiedAdminSignedIn()) return false;
+  if (!isFirebaseGoogleAdminSignedIn() || !auth.currentUser) return false;
+  const uid = auth.currentUser.uid;
+  try {
+    const publicItem = {
+      locked: Boolean(state.locked),
+      lockRevision: Math.max(3, Math.round(Number(state.lockRevision) || 3)),
+      title: clampString(state.title, 160),
+      message: clampString(state.message, 600),
+      supportContact: clampString(state.supportContact, 200),
+      storageUsedLabel: clampString(state.storageUsedLabel, 80),
+      updatedAt: Number.isFinite(state.updatedAt) ? state.updatedAt : Date.now()
+    };
+
+    const ref = doc(db, 'portal_catalog', 'portal_lock');
+    const existingSnap = await getDoc(ref).catch(() => null);
+    if (existingSnap && existingSnap.exists()) {
+      const existingData = existingSnap.data();
+      if (existingData?.createdByUid === uid) {
+        await updateDoc(ref, {
+          isPublic: true,
+          items: [publicItem],
+          updatedAt: serverTimestamp()
+        });
+      } else {
+        await deleteDoc(ref).catch(() => {});
+        await setDoc(ref, {
+          id: 'portal_lock',
+          isPublic: true,
+          items: [publicItem],
+          createdByUid: uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+      }
+    } else {
+      await setDoc(ref, {
+        id: 'portal_lock',
+        isPublic: true,
+        items: [publicItem],
+        createdByUid: uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    }
+
+    // Store salted unlock key hash strictly in admin-only workspace (never in public portal_catalog)
+    if (unlockKeyHash && unlockKeyHash.startsWith('sha256$')) {
+      await syncAdminWorkspaceToFirestore('admin_security', {
+        securityConfig: {
+          portalLockKeyHash: clampString(unlockKeyHash, 200),
+          portalLockKeyUpdatedAt: Date.now()
+        }
+      }).catch(() => {});
+    }
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchPortalLockFromFirestore(): Promise<FirestorePortalLockRecord | null> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return null;
+  }
+  try {
+    // Use full Firestore SDK (long-polling + offline cache) instead of firestore/lite REST fetch
+    const snap = await realtimeGetDoc(realtimeDoc(realtimeDb, 'portal_catalog', 'portal_lock'));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    const first = Array.isArray(data?.items) ? data.items[0] : null;
+    if (!first || typeof first !== 'object') return null;
+    const rev = Number(first.lockRevision);
+    if (!Number.isFinite(rev) || rev < 3) return null;
+    return {
+      locked: Boolean(first.locked),
+      lockRevision: rev,
+      title: typeof first.title === 'string' ? first.title.slice(0, 160) : '',
+      message: typeof first.message === 'string' ? first.message.slice(0, 600) : '',
+      supportContact: typeof first.supportContact === 'string' ? first.supportContact.slice(0, 200) : '',
+      storageUsedLabel: typeof first.storageUsedLabel === 'string' ? first.storageUsedLabel.slice(0, 80) : '',
+      updatedAt: Number.isFinite(Number(first.updatedAt)) ? Number(first.updatedAt) : 0
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchPortalLockKeyHashFromFirestore(): Promise<string | null> {
+  if (!isFirebaseGoogleAdminSignedIn() || !auth.currentUser) return null;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
+  try {
+    const snap = await realtimeGetDoc(realtimeDoc(realtimeDb, 'admin_workspace', 'admin_security'));
+    if (!snap.exists()) return null;
+    const hash = snap.data()?.securityConfig?.portalLockKeyHash;
+    return typeof hash === 'string' && hash.startsWith('sha256$') ? hash : null;
+  } catch {
+    return null;
+  }
+}
+
 

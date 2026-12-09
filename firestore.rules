@@ -250,7 +250,7 @@ service cloud.firestore {
         data.keys().hasOnly(['id', 'isPublic', 'items', 'createdByUid', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         data.id == catalogId &&
-        data.id in ['courses', 'test_series', 'batches', 'study_materials', 'notifications', 'teachers_public'] &&
+        data.id in ['courses', 'test_series', 'batches', 'study_materials', 'notifications', 'teachers_public', 'portal_lock'] &&
         data.isPublic is bool &&
         isBoundedMapList(data.items, 100) &&
         data.createdByUid is string && data.createdByUid == request.auth.uid && data.createdByUid.size() <= 128 &&

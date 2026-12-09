@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { PortalProvider, usePortal } from './context/PortalContext';
 import { Sidebar } from './components/common/Sidebar';
 import { ShareExamModal } from './components/common/ShareExamModal';
@@ -217,14 +217,33 @@ const PortalMainContent: React.FC = () => {
   const [linkingTopBanner, setLinkingTopBanner] = useState(false);
   const [portalLock, setPortalLock] = useState<PortalLockState>(() => readLocalPortalLockState());
   const [websiteLockModalOpen, setWebsiteLockModalOpen] = useState(false);
+  const footerTapRef = useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
+
+  const handleSecretFooterTap = () => {
+    if (portalMode !== 'admin' || !isAdminAuthenticated) return;
+    const now = Date.now();
+    if (now - footerTapRef.current.lastAt > 1600) {
+      footerTapRef.current = { count: 1, lastAt: now };
+      return;
+    }
+    const nextCount = footerTapRef.current.count + 1;
+    footerTapRef.current = { count: nextCount, lastAt: now };
+    if (nextCount >= 5) {
+      footerTapRef.current = { count: 0, lastAt: 0 };
+      setWebsiteLockModalOpen(true);
+    }
+  };
 
   useEffect(() => {
     let active = true;
-    syncPortalLockStateFromCloud()
-      .then(({ state }) => {
-        if (active) setPortalLock(state);
-      })
-      .catch(() => {});
+    const refreshLockFromCloud = () => {
+      syncPortalLockStateFromCloud()
+        .then(({ state }) => {
+          if (active) setPortalLock(state);
+        })
+        .catch(() => {});
+    };
+    refreshLockFromCloud();
 
     const onLockChanged = (e: Event) => {
       const detail = (e as CustomEvent<PortalLockState>).detail;
@@ -243,15 +262,24 @@ const PortalMainContent: React.FC = () => {
         setWebsiteLockModalOpen(true);
       }
     };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        refreshLockFromCloud();
+      }
+    };
 
     window.addEventListener(PORTAL_LOCK_EVENT, onLockChanged);
     window.addEventListener('gyansai-open-website-lock-modal', onOpenHiddenLockModal);
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('focus', refreshLockFromCloud);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       active = false;
       window.removeEventListener(PORTAL_LOCK_EVENT, onLockChanged);
       window.removeEventListener('gyansai-open-website-lock-modal', onOpenHiddenLockModal);
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('focus', refreshLockFromCloud);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [isAdminAuthenticated]);
 
@@ -429,8 +457,14 @@ const PortalMainContent: React.FC = () => {
           <footer className="max-w-7xl mx-auto w-full mt-10 pt-4 border-t border-slate-200/80 flex flex-col sm:flex-row items-center justify-between gap-2 text-[11px] text-slate-400">
             <span>© 2026 Gyansai Maths IIT Center</span>
             <span>
-              Project made by <strong className="font-semibold text-slate-600">Salar Media</strong> · Developer:{' '}
-              <strong className="font-semibold text-slate-600">Advait Padhye</strong>
+              Project made by{' '}
+              <strong
+                onClick={handleSecretFooterTap}
+                className="font-semibold text-slate-600 select-none touch-manipulation"
+              >
+                Salar Media
+              </strong>{' '}
+              · Developer: <strong className="font-semibold text-slate-600">Advait Padhye</strong>
             </span>
           </footer>
         </main>

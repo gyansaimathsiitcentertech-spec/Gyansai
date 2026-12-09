@@ -8,15 +8,20 @@ import {
 import {
   getFirestore,
   initializeFirestore,
+  setLogLevel as setFirestoreLogLevel,
   doc,
   getDocFromServer,
   type Firestore
 } from 'firebase/firestore';
 import {
   getFirestore as getFirestoreLite,
+  setLogLevel as setLiteLogLevel,
   type Firestore as FirestoreLite
 } from 'firebase/firestore/lite';
 import firebaseConfig from '../firebase-applet-config.json';
+
+setFirestoreLogLevel('silent');
+setLiteLogLevel('silent');
 
 const env = (import.meta as any).env || {};
 const readEnv = (key: string): string => {
@@ -56,6 +61,8 @@ export const dbLite: FirestoreLite = getFirestoreLite(
   app,
   resolvedFirebaseConfig.firestoreDatabaseId || '(default)'
 );
+setFirestoreLogLevel('silent');
+setLiteLogLevel('silent');
 export const auth = getAuth(app);
 setPersistence(auth, browserLocalPersistence).catch(() => {});
 export const googleProvider = new GoogleAuthProvider();

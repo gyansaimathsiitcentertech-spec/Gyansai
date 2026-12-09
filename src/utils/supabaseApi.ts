@@ -1047,6 +1047,7 @@ export async function supabaseRenameVaultFile(
 
 export interface CloudPortalLockState {
   locked: boolean;
+  lockRevision?: number;
   title?: string;
   message?: string;
   supportContact?: string;
@@ -1073,6 +1074,7 @@ export async function supabaseFetchPortalLockStatus(): Promise<{
       hasUnlockKey: Boolean(json.hasUnlockKey),
       state: {
         locked: Boolean(json.data.locked),
+        lockRevision: typeof json.data.lockRevision === 'number' ? json.data.lockRevision : undefined,
         title: typeof json.data.title === 'string' ? json.data.title : undefined,
         message: typeof json.data.message === 'string' ? json.data.message : undefined,
         supportContact: typeof json.data.supportContact === 'string' ? json.data.supportContact : undefined,

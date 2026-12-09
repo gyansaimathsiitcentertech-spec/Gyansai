@@ -605,12 +605,12 @@
     },
     "PortalCatalog": {
       "title": "PortalCatalog",
-      "description": "Publicly readable portal catalog collection document (courses, test_series, batches, study_materials, notifications, teachers_public) containing bounded native item maps managed by verified admins",
+      "description": "Publicly readable portal catalog collection document (courses, test_series, batches, study_materials, notifications, teachers_public, portal_lock) containing bounded native item maps managed by verified admins",
       "type": "object",
       "properties": {
         "id": {
           "type": "string",
-          "enum": ["courses", "test_series", "batches", "study_materials", "notifications", "teachers_public"]
+          "enum": ["courses", "test_series", "batches", "study_materials", "notifications", "teachers_public", "portal_lock"]
         },
         "isPublic": {
           "type": "boolean"

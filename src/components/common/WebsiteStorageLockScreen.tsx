@@ -39,11 +39,11 @@ export const WebsiteStorageLockScreen: React.FC<WebsiteStorageLockScreenProps> =
   };
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] flex flex-col justify-between px-4 py-8 sm:px-6 font-sans">
+    <div className="min-h-[100dvh] bg-[#F8FAFC] flex flex-col justify-between px-3.5 py-6 sm:px-6 sm:py-8 font-sans">
       <div className="max-w-xl w-full mx-auto my-auto">
         <div className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
           {/* Top Warning Strip */}
-          <div className="bg-red-50 border-b border-red-200 px-6 py-3.5 flex items-center justify-between gap-3">
+          <div className="bg-red-50 border-b border-red-200 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-red-800">
               <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
               <span>Service Paused — Cloud Storage Quota Exceeded</span>
@@ -53,7 +53,7 @@ export const WebsiteStorageLockScreen: React.FC<WebsiteStorageLockScreenProps> =
             </span>
           </div>
 
-          <div className="p-6 sm:p-8 space-y-6">
+          <div className="p-4 sm:p-8 space-y-5 sm:space-y-6">
             {/* Institute Identity */}
             <div className="flex items-center gap-3">
               <InstituteLogo
@@ -73,7 +73,7 @@ export const WebsiteStorageLockScreen: React.FC<WebsiteStorageLockScreenProps> =
 
             {/* Headline & Explanation */}
             <div className="space-y-2">
-              <h1 className="text-2xl font-bold text-slate-900 tracking-tight leading-snug">
+              <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight leading-snug">
                 {lockState.title}
               </h1>
               <p className="text-sm text-slate-600 leading-relaxed">
@@ -82,10 +82,10 @@ export const WebsiteStorageLockScreen: React.FC<WebsiteStorageLockScreenProps> =
             </div>
 
             {/* 100% Full Storage Gauge */}
-            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
-              <div className="flex items-center justify-between gap-2 text-xs">
+            <div className="p-3.5 sm:p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
-                  <HardDrive className="w-4 h-4 text-red-600" />
+                  <HardDrive className="w-4 h-4 text-red-600 shrink-0" />
                   <span>Allocated Storage Capacity</span>
                 </span>
                 <span className="font-mono tabular-nums font-bold text-red-700">
@@ -95,7 +95,7 @@ export const WebsiteStorageLockScreen: React.FC<WebsiteStorageLockScreenProps> =
               <div className="w-full h-3 bg-slate-200 rounded-full overflow-hidden">
                 <div className="h-full w-full bg-red-600 rounded-full" />
               </div>
-              <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500">
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] font-mono tabular-nums text-slate-500">
                 <span>0 B available</span>
                 <span>Renewal required to resume access</span>
               </div>
@@ -103,9 +103,9 @@ export const WebsiteStorageLockScreen: React.FC<WebsiteStorageLockScreenProps> =
 
             {/* Support Contact Info */}
             {lockState.supportContact && (
-              <div className="flex items-start gap-2.5 text-xs text-slate-600 bg-blue-50/60 border border-blue-100 rounded-lg px-4 py-3">
+              <div className="flex items-start gap-2.5 text-xs text-slate-600 bg-blue-50/60 border border-blue-100 rounded-lg px-3.5 sm:px-4 py-3">
                 <Phone className="w-4 h-4 text-[#002FA7] shrink-0 mt-0.5" />
-                <div>
+                <div className="min-w-0 break-words">
                   <span className="font-semibold text-slate-800">Renewal Support: </span>
                   <span>{lockState.supportContact}</span>
                 </div>
@@ -114,7 +114,7 @@ export const WebsiteStorageLockScreen: React.FC<WebsiteStorageLockScreenProps> =
 
             {/* Renewal / API Unlock Key Form */}
             <form onSubmit={handleUnlockSubmit} className="pt-4 border-t border-slate-100 space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-1">
                 <label className="text-xs font-semibold text-slate-800 inline-flex items-center gap-1.5">
                   <KeyRound className="w-3.5 h-3.5 text-[#002FA7]" />
                   <span>Renewal Unlock Key</span>
@@ -141,12 +141,12 @@ export const WebsiteStorageLockScreen: React.FC<WebsiteStorageLockScreenProps> =
                     }}
                     placeholder="Enter renewal unlock key (e.g. SM-XXXX-XXXX-XXXX)"
                     autoComplete="off"
-                    className="w-full pl-3.5 pr-10 py-2.5 bg-white border border-slate-300 rounded-lg text-xs font-mono text-slate-900 focus:outline-none focus:border-[#002FA7]"
+                    className="w-full pl-3.5 pr-10 py-2.5 bg-white border border-slate-300 rounded-lg text-base sm:text-xs font-mono text-slate-900 focus:outline-none focus:border-[#002FA7]"
                   />
                   <button
                     type="button"
                     onClick={() => setShowKey(prev => !prev)}
-                    className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-700 cursor-pointer"
+                    className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-700 cursor-pointer touch-manipulation"
                     aria-label={showKey ? 'Hide key' : 'Show key'}
                   >
                     {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -156,7 +156,7 @@ export const WebsiteStorageLockScreen: React.FC<WebsiteStorageLockScreenProps> =
                 <button
                   type="submit"
                   disabled={verifying || !unlockKey.trim()}
-                  className="px-5 py-2.5 bg-[#002FA7] hover:bg-blue-800 text-white rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition whitespace-nowrap disabled:opacity-50"
+                  className="w-full sm:w-auto px-5 py-2.5 bg-[#002FA7] hover:bg-blue-800 text-white rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition whitespace-nowrap disabled:opacity-50 touch-manipulation"
                 >
                   {verifying ? (
                     <>

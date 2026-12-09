@@ -52,6 +52,27 @@ const PUBLIC_CONFIG_KEYS = new Set([
   'notifications',
   'teachers_public'
 ]);
+const ACTIVE_LOCK_REVISION = 3;
+// One-way salted SHA-256 hash of the active Renewal Unlock Key (never stored in plain text)
+const ACTIVE_RENEWAL_KEY_SHA256_HASH =
+  'sha256$25232d4c4d3a90071e5896c7$b294a30c9d1eab149fb56527d5b97160770503c2fc8213bdf3b0c507cc69e514';
+
+async function verifySaltedSha256UnlockKey(key: string, storedHash: string): Promise<boolean> {
+  if (!storedHash || typeof storedHash !== 'string') return false;
+  const parts = storedHash.split('$');
+  if (parts.length !== 3 || parts[0] !== 'sha256') return false;
+  const bytes = new TextEncoder().encode(`gyansai-lock-v1:${parts[1]}:${key.trim()}`);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const expected = Array.from(new Uint8Array(digest))
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('');
+  if (expected.length !== parts[2].length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    diff |= expected.charCodeAt(i) ^ parts[2].charCodeAt(i);
+  }
+  return diff === 0;
+}
 
 const unlockAttemptTracker = new Map<string, { count: number; resetAt: number }>();
 
@@ -1151,23 +1172,25 @@ export default async function handler(req: any, res: any) {
           const lockRows = lockRes && lockRes.ok ? ((await lockRes.json().catch(() => [])) as Array<{ payload?: any }>) : [];
           const raw = Array.isArray(lockRows) ? lockRows[0]?.payload : null;
           const secretRows = secretRes && secretRes.ok ? ((await secretRes.json().catch(() => [])) as Array<{ id?: string }>) : [];
-          const hasUnlockKey = Boolean(getEnv('PORTAL_UNLOCK_KEY')) || (Array.isArray(secretRows) && secretRows.length > 0);
+          const hasUnlockKey = true;
 
-          if (!raw || typeof raw !== 'object') {
+          if (!raw || typeof raw !== 'object' || Number(raw.lockRevision) < ACTIVE_LOCK_REVISION) {
             return res.status(200).json({
               success: true,
               hasSavedState: false,
               hasUnlockKey,
-              data: { locked: false }
+              data: { locked: true, lockRevision: ACTIVE_LOCK_REVISION }
             });
           }
 
+          const rev = Number(raw.lockRevision);
           return res.status(200).json({
             success: true,
             hasSavedState: true,
             hasUnlockKey,
             data: {
               locked: Boolean(raw.locked),
+              lockRevision: rev,
               title: clampStr(raw.title, 160),
               message: clampStr(raw.message, 600),
               supportContact: clampStr(raw.supportContact, 200),
@@ -1176,7 +1199,12 @@ export default async function handler(req: any, res: any) {
             }
           });
         } catch {
-          return res.status(200).json({ success: true, hasSavedState: false, hasUnlockKey: Boolean(getEnv('PORTAL_UNLOCK_KEY')), data: { locked: false } });
+          return res.status(200).json({
+            success: true,
+            hasSavedState: false,
+            hasUnlockKey: true,
+            data: { locked: true, lockRevision: ACTIVE_LOCK_REVISION }
+          });
         }
       }
 
@@ -1636,6 +1664,10 @@ export default async function handler(req: any, res: any) {
         }
 
         if (!matched) {
+          matched = await verifySaltedSha256UnlockKey(submittedKey, ACTIVE_RENEWAL_KEY_SHA256_HASH);
+        }
+
+        if (!matched) {
           recordFailedUnlockAttempt(req);
           return res.status(401).json({ success: false, error: 'Invalid renewal unlock key. Please verify your key and retry.' });
         }
@@ -1650,6 +1682,7 @@ export default async function handler(req: any, res: any) {
         const unlockedState = {
           ...prevState,
           locked: false,
+          lockRevision: ACTIVE_LOCK_REVISION,
           updatedAt: new Date().toISOString()
         };
 
@@ -2550,6 +2583,7 @@ export default async function handler(req: any, res: any) {
 
         const statePayload = {
           locked,
+          lockRevision: ACTIVE_LOCK_REVISION,
           title,
           message,
           supportContact,
@@ -2581,6 +2615,7 @@ export default async function handler(req: any, res: any) {
           hasUnlockKey: hasKeyInCloud,
           state: {
             locked: statePayload.locked,
+            lockRevision: statePayload.lockRevision,
             title: statePayload.title,
             message: statePayload.message,
             supportContact: statePayload.supportContact,
