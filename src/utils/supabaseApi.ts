@@ -1045,4 +1045,111 @@ export async function supabaseRenameVaultFile(
   }
 }
 
+export interface CloudPortalLockState {
+  locked: boolean;
+  title?: string;
+  message?: string;
+  supportContact?: string;
+  storageUsedLabel?: string;
+  updatedAt?: string | null;
+}
+
+export async function supabaseFetchPortalLockStatus(): Promise<{
+  hasSavedState: boolean;
+  hasUnlockKey: boolean;
+  state: CloudPortalLockState;
+} | null> {
+  if (!(await isSupabaseCloudEnabled())) return null;
+  try {
+    const res = await fetch('/api/cloud-sync?action=portal-lock-status', {
+      method: 'GET',
+      headers: { Accept: 'application/json' }
+    });
+    if (!res.ok) return null;
+    const json = await parseApiJson(res);
+    if (!json || !json.success || !json.data) return null;
+    return {
+      hasSavedState: Boolean(json.hasSavedState),
+      hasUnlockKey: Boolean(json.hasUnlockKey),
+      state: {
+        locked: Boolean(json.data.locked),
+        title: typeof json.data.title === 'string' ? json.data.title : undefined,
+        message: typeof json.data.message === 'string' ? json.data.message : undefined,
+        supportContact: typeof json.data.supportContact === 'string' ? json.data.supportContact : undefined,
+        storageUsedLabel: typeof json.data.storageUsedLabel === 'string' ? json.data.storageUsedLabel : undefined,
+        updatedAt: typeof json.data.updatedAt === 'string' ? json.data.updatedAt : null
+      }
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function supabaseSetPortalLock(params: {
+  locked: boolean;
+  title?: string;
+  message?: string;
+  supportContact?: string;
+  storageUsedLabel?: string;
+  unlockKey?: string;
+}): Promise<{ success: boolean; state?: CloudPortalLockState; hasUnlockKey?: boolean; error?: string }> {
+  try {
+    const headers = await getAdminAuthHeaders();
+    const res = await fetch('/api/cloud-sync', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({
+        action: 'set-portal-lock',
+        locked: Boolean(params.locked),
+        title: params.title || '',
+        message: params.message || '',
+        supportContact: params.supportContact || '',
+        storageUsedLabel: params.storageUsedLabel || '',
+        ...(params.unlockKey ? { unlockKey: params.unlockKey } : {})
+      })
+    });
+    const json = await parseApiJson(res);
+    if (!res.ok || !json.success) {
+      return { success: false, error: extractErrorText(json.error, `Lock update failed (${res.status})`) };
+    }
+    return {
+      success: true,
+      hasUnlockKey: Boolean(json.hasUnlockKey),
+      state: json.state as CloudPortalLockState | undefined
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to update website lock status.' };
+  }
+}
+
+export async function supabaseUnlockPortal(unlockKey: string): Promise<{
+  success: boolean;
+  state?: CloudPortalLockState;
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/cloud-sync', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-Requested-With': 'XMLHttpRequest'
+      },
+      body: JSON.stringify({
+        action: 'unlock-portal',
+        unlockKey: unlockKey.trim()
+      })
+    });
+    const json = await parseApiJson(res);
+    if (!res.ok || !json.success) {
+      return { success: false, error: extractErrorText(json.error, 'Invalid renewal unlock key.') };
+    }
+    return { success: true, state: json.state as CloudPortalLockState | undefined };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Unable to verify unlock key right now.' };
+  }
+}
+
+
 

@@ -166,6 +166,7 @@ interface PortalContextType {
   generateDeviceSyncLink: (ttlHours?: number) => Promise<{ success: boolean; url?: string; expiresAt?: string; error?: string }>;
   claimCloudPasscode: (password: string) => Promise<{ success: boolean; error?: string }>;
   revokeOtherDevices: () => Promise<{ success: boolean; error?: string }>;
+  unlinkThisDevice: () => void;
   syncAllExamsToCloud: () => Promise<void>;
   syncSingleExamToCloud: (examObj: Exam, options?: { notifySuccess?: boolean }) => Promise<ExamSyncResult | null>;
   logoutAdmin: () => void;
@@ -421,6 +422,34 @@ function writeAdminAuthFlag(isAuth: boolean): void {
     }
   } catch {}
   saveToStorage('admin_auth', isAuth);
+}
+
+const ADMIN_PANEL_LOCKED_KEY = STORAGE_PREFIX + 'admin_panel_locked';
+
+function readAdminConsoleLocked(): boolean {
+  try {
+    if (typeof window === 'undefined') return false;
+    return (
+      sessionStorage.getItem(ADMIN_PANEL_LOCKED_KEY) === 'true' ||
+      localStorage.getItem(ADMIN_PANEL_LOCKED_KEY) === 'true'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function writeAdminConsoleLocked(locked: boolean): void {
+  try {
+    if (typeof window !== 'undefined') {
+      if (locked) {
+        sessionStorage.setItem(ADMIN_PANEL_LOCKED_KEY, 'true');
+        localStorage.setItem(ADMIN_PANEL_LOCKED_KEY, 'true');
+      } else {
+        sessionStorage.removeItem(ADMIN_PANEL_LOCKED_KEY);
+        localStorage.removeItem(ADMIN_PANEL_LOCKED_KEY);
+      }
+    }
+  } catch {}
 }
 
 function readSavedPortalMode(): PortalMode | null {
@@ -1157,7 +1186,47 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         });
         if (status.authenticated) {
           const email = status.email || ADMIN_EMAIL;
+          // Always preserve the One-Time Device Cloud Link status on this device
           setFirebaseAdminEmail(email);
+          const panelLocked = readAdminConsoleLocked();
+          if (!panelLocked) {
+            setIsAdminAuthenticated(true);
+            writeAdminAuthFlag(true);
+            if (typeof window !== 'undefined' && !hasExamRouteInLocation() && !sessionStorage.getItem('cbt_active_taking_exam')) {
+              const pathLower = window.location.pathname.toLowerCase();
+              const savedMode = readSavedPortalMode();
+              if (pathLower.includes('/admin') || savedMode === 'admin') {
+                const adminUser = INITIAL_USERS.find(u => u.role === 'admin') || INITIAL_USERS[0];
+                setCurrentUser(prev => (prev?.role === 'admin' ? prev : adminUser));
+                if (portalModeRef.current !== 'admin') {
+                  portalModeRef.current = 'admin';
+                  setPortalModeState('admin');
+                  writeSavedPortalMode('admin');
+                }
+              }
+            }
+            hydrateAndSyncAdminCloud().catch(() => {});
+          }
+        }
+      } catch {
+        // Non-fatal fallback
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Monitor Firebase Auth state for admin cloud sync & session recovery after refresh
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      if (fbUser && fbUser.emailVerified && fbUser.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()) {
+        // Keep the One-Time Device Cloud Link alive even if Admin Panel was signed out / locked
+        setFirebaseAdminEmail(fbUser.email);
+        // Exchange Google token for a persistent 30-day HttpOnly server session so future visits need zero login
+        supabaseExchangeGoogleSession().catch(() => {});
+        const panelLocked = readAdminConsoleLocked();
+        if (!panelLocked) {
           setIsAdminAuthenticated(true);
           writeAdminAuthFlag(true);
           if (typeof window !== 'undefined' && !hasExamRouteInLocation() && !sessionStorage.getItem('cbt_active_taking_exam')) {
@@ -1173,40 +1242,8 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               }
             }
           }
-          hydrateAndSyncAdminCloud().catch(() => {});
+          await hydrateAndSyncAdminCloud();
         }
-      } catch {
-        // Non-fatal fallback
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  // Monitor Firebase Auth state for admin cloud sync & session recovery after refresh
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      if (fbUser && fbUser.emailVerified && fbUser.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()) {
-        setFirebaseAdminEmail(fbUser.email);
-        setIsAdminAuthenticated(true);
-        writeAdminAuthFlag(true);
-        // Exchange Google token for a persistent 30-day HttpOnly server session so future visits need zero login
-        supabaseExchangeGoogleSession().catch(() => {});
-        if (typeof window !== 'undefined' && !hasExamRouteInLocation() && !sessionStorage.getItem('cbt_active_taking_exam')) {
-          const pathLower = window.location.pathname.toLowerCase();
-          const savedMode = readSavedPortalMode();
-          if (pathLower.includes('/admin') || savedMode === 'admin') {
-            const adminUser = INITIAL_USERS.find(u => u.role === 'admin') || INITIAL_USERS[0];
-            setCurrentUser(prev => (prev?.role === 'admin' ? prev : adminUser));
-            if (portalModeRef.current !== 'admin') {
-              portalModeRef.current = 'admin';
-              setPortalModeState('admin');
-              writeSavedPortalMode('admin');
-            }
-          }
-        }
-        await hydrateAndSyncAdminCloud();
       } else if (!isVerifiedAdminSignedIn()) {
         setFirebaseAdminEmail(null);
       }
@@ -2914,6 +2951,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const enterAdminConsole = (keepExistingTab = false) => {
     const adminUser = users.find(u => u.role === 'admin') || INITIAL_USERS[0];
+    writeAdminConsoleLocked(false);
     setIsAdminAuthenticated(true);
     writeAdminAuthFlag(true);
     setCurrentUser(adminUser);
@@ -2930,6 +2968,32 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
     } catch {}
     return adminUser;
+  };
+
+  const restoreExistingDeviceCloudLink = async (): Promise<boolean> => {
+    // 1. Check existing One-Time Firebase Google device link
+    const fbUser = auth.currentUser;
+    if (fbUser && fbUser.emailVerified && fbUser.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()) {
+      setFirebaseAdminEmail(fbUser.email);
+      supabaseExchangeGoogleSession().catch(() => {});
+      hydrateAndSyncAdminCloud().catch(() => {});
+      return true;
+    }
+    // 2. Check existing One-Time 30-day server Cloud Sync session cookie
+    if (await isSupabaseCloudEnabled()) {
+      const status = await supabaseCheckSessionStatus().catch(() => null);
+      if (status?.authenticated) {
+        setFirebaseAdminEmail(status.email || ADMIN_EMAIL);
+        hydrateAndSyncAdminCloud().catch(() => {});
+        return true;
+      }
+    }
+    if (isVerifiedAdminSignedIn()) {
+      setFirebaseAdminEmail(prev => prev || ADMIN_EMAIL);
+      hydrateAndSyncAdminCloud().catch(() => {});
+      return true;
+    }
+    return false;
   };
 
   const loginAdmin = async (
@@ -2958,11 +3022,16 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           error: serverRes.error || 'Invalid administrator password. Please check your credentials.'
         };
       }
-      // Server passcode not set yet: allow local password unlock and notify admin to save/claim once
+      // Server passcode not set yet: allow local password unlock and preserve any existing One-Time Device Cloud Link
       if (trimmed === expectedPassword) {
         const adminUser = enterAdminConsole(false);
-        showToast(`Welcome, ${adminUser.name}! Save your Cloud Passcode once in Settings to auto-sync all devices.`);
-        return { success: true, cloudConnected: false, needsSetup: true };
+        const alreadyLinked = await restoreExistingDeviceCloudLink();
+        showToast(
+          alreadyLinked
+            ? `Welcome back, ${adminUser.name}! One-Time Cloud Sync is still active on this device.`
+            : `Welcome, ${adminUser.name}! Link this device once or set a Cloud Passcode in Settings to auto-sync.`
+        );
+        return { success: true, cloudConnected: alreadyLinked, needsSetup: !alreadyLinked };
       }
       return {
         success: false,
@@ -2970,11 +3039,16 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       };
     }
 
-    // 2. Local non-Supabase dev mode fallback
+    // 2. Local / Firestore mode password login — automatically keeps existing One-Time Google Cloud link intact!
     if (trimmed === expectedPassword) {
       const adminUser = enterAdminConsole(false);
-      showToast(`Admin access granted. Welcome, ${adminUser.name}!`);
-      return { success: true, cloudConnected: false };
+      const alreadyLinked = await restoreExistingDeviceCloudLink();
+      showToast(
+        alreadyLinked
+          ? `Welcome back, ${adminUser.name}! One-Time Cloud Sync is active on this device.`
+          : `Admin access granted. Welcome, ${adminUser.name}!`
+      );
+      return { success: true, cloudConnected: alreadyLinked };
     }
     return {
       success: false,
@@ -3074,6 +3148,31 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const logoutAdmin = () => {
+    // Lock & exit Admin Console while PRESERVING the One-Time Cloud Sync device link (Firebase Google + 30-day session cookie)
+    // so logging back in NEVER breaks Cloud Sync or asks to re-link this device!
+    writeAdminConsoleLocked(true);
+    setIsAdminAuthenticated(false);
+    writeAdminAuthFlag(false);
+    writeSavedPortalMode('landing');
+    const studentUser = users.find(u => u.role === 'student') || INITIAL_USERS[1];
+    setCurrentUser(studentUser);
+    portalModeRef.current = 'landing';
+    setPortalModeState('landing');
+    try {
+      if (typeof window !== 'undefined') {
+        window.history.pushState({}, '', '/');
+      }
+    } catch {}
+    showToast(
+      firebaseAdminEmail
+        ? 'Signed out of Admin Console. One-Time Cloud Sync stays linked on this device.'
+        : 'Signed out of Administrator Console.'
+    );
+  };
+
+  const unlinkThisDevice = () => {
+    // Explicitly removes the One-Time Cloud Sync link from this browser (use on shared/public computers)
+    writeAdminConsoleLocked(true);
     setIsAdminAuthenticated(false);
     setFirebaseAdminEmail(null);
     writeAdminAuthFlag(false);
@@ -3089,7 +3188,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         window.history.pushState({}, '', '/');
       }
     } catch {}
-    showToast('Signed out of Administrator Console.');
+    showToast('This device has been unlinked from Cloud Sync and signed out.');
   };
 
   const requestAdminAccess = () => {
@@ -3143,6 +3242,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         generateDeviceSyncLink,
         claimCloudPasscode,
         revokeOtherDevices,
+        unlinkThisDevice,
         syncAllExamsToCloud,
         syncSingleExamToCloud,
         logoutAdmin,

@@ -25,7 +25,8 @@ export const InstituteSettingsView: React.FC = () => {
     signInAdminWithGoogle,
     generateDeviceSyncLink,
     claimCloudPasscode,
-    revokeOtherDevices
+    revokeOtherDevices,
+    unlinkThisDevice
   } = usePortal();
 
   // State matching Screenshots 477, 478, 479 initialized with settings
@@ -896,6 +897,16 @@ export const InstituteSettingsView: React.FC = () => {
                 >
                   <LogOut className="w-3.5 h-3.5" />
                   <span>{revokingDevices ? 'Signing Out...' : 'Sign Out Other Devices'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => unlinkThisDevice()}
+                  className="px-3.5 py-2 bg-white hover:bg-red-50 border border-red-200 text-red-700 font-semibold text-xs rounded flex items-center space-x-1.5 cursor-pointer transition"
+                  title="Permanently remove the One-Time Cloud Sync link from this browser (normal Sign Out keeps it linked)"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Unlink This Device</span>
                 </button>
               </div>
 

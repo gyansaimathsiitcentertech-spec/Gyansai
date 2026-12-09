@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { PortalProvider, usePortal } from './context/PortalContext';
 import { Sidebar } from './components/common/Sidebar';
 import { ShareExamModal } from './components/common/ShareExamModal';
@@ -19,6 +19,14 @@ import { LoginView } from './components/public/LoginView';
 import { OnlineExamInterface } from './components/exam/OnlineExamInterface';
 import { ToastContainer } from './components/common/ToastContainer';
 import { InstituteLogo } from './components/common/InstituteLogo';
+import { WebsiteStorageLockScreen } from './components/common/WebsiteStorageLockScreen';
+import { HiddenWebsiteLockModal } from './components/admin/HiddenWebsiteLockModal';
+import {
+  PORTAL_LOCK_EVENT,
+  PortalLockState,
+  readLocalPortalLockState,
+  syncPortalLockStateFromCloud
+} from './utils/portalLock';
 import { Lock, Eye, EyeOff, AlertTriangle } from 'lucide-react';
 import { ADMIN_EMAIL } from './firebase';
 
@@ -207,6 +215,45 @@ const PortalMainContent: React.FC = () => {
   } = usePortal();
 
   const [linkingTopBanner, setLinkingTopBanner] = useState(false);
+  const [portalLock, setPortalLock] = useState<PortalLockState>(() => readLocalPortalLockState());
+  const [websiteLockModalOpen, setWebsiteLockModalOpen] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    syncPortalLockStateFromCloud()
+      .then(({ state }) => {
+        if (active) setPortalLock(state);
+      })
+      .catch(() => {});
+
+    const onLockChanged = (e: Event) => {
+      const detail = (e as CustomEvent<PortalLockState>).detail;
+      if (detail && typeof detail === 'object') {
+        setPortalLock(detail);
+      } else {
+        setPortalLock(readLocalPortalLockState());
+      }
+    };
+    const onOpenHiddenLockModal = () => {
+      if (isAdminAuthenticated) setWebsiteLockModalOpen(true);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isAdminAuthenticated && (e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        setWebsiteLockModalOpen(true);
+      }
+    };
+
+    window.addEventListener(PORTAL_LOCK_EVENT, onLockChanged);
+    window.addEventListener('gyansai-open-website-lock-modal', onOpenHiddenLockModal);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      active = false;
+      window.removeEventListener(PORTAL_LOCK_EVENT, onLockChanged);
+      window.removeEventListener('gyansai-open-website-lock-modal', onOpenHiddenLockModal);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isAdminAuthenticated]);
 
   const handleOneTimeDeviceLink = async () => {
     if (linkingTopBanner) return;
@@ -220,6 +267,19 @@ const PortalMainContent: React.FC = () => {
       setLinkingTopBanner(false);
     }
   };
+
+  // 0. Full-Website Out-of-Storage Renewal Lock Screen (locks Homepage, Student Portal, Exams & Admin Console)
+  if (portalLock.locked) {
+    return (
+      <>
+        <WebsiteStorageLockScreen
+          lockState={portalLock}
+          onUnlocked={() => setPortalLock(readLocalPortalLockState())}
+        />
+        <ToastContainer />
+      </>
+    );
+  }
 
   // 1. Fullscreen Online Exam CBT mode (Zero Share UI / Modal)
   if (portalMode === 'taking_exam') {
@@ -383,6 +443,10 @@ const PortalMainContent: React.FC = () => {
           <CreateFolderModal />
           <CreateQuestionModal />
           <ViewQuestionsModal />
+          <HiddenWebsiteLockModal
+            open={websiteLockModalOpen}
+            onClose={() => setWebsiteLockModalOpen(false)}
+          />
         </>
       )}
       <QuickJoinModal />

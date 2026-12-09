@@ -44,6 +44,7 @@ const ADMIN_SESSION_COOKIE = 'gyansai_cloud_session';
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
 const PUBLIC_CONFIG_KEYS = new Set([
   'portal_settings',
+  'portal_lock_state',
   'courses',
   'test_series',
   'batches',
@@ -51,6 +52,40 @@ const PUBLIC_CONFIG_KEYS = new Set([
   'notifications',
   'teachers_public'
 ]);
+
+const unlockAttemptTracker = new Map<string, { count: number; resetAt: number }>();
+
+function checkUnlockRateLimit(req: any): { allowed: boolean; retryAfterSec?: number } {
+  const fwd = req?.headers?.['x-forwarded-for'];
+  const ip = (Array.isArray(fwd) ? fwd[0] : String(fwd || req?.socket?.remoteAddress || 'unknown'))
+    .split(',')[0]
+    .trim()
+    .slice(0, 64);
+  const now = Date.now();
+  const entry = unlockAttemptTracker.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    return { allowed: true };
+  }
+  if (entry.count >= 10) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) };
+  }
+  return { allowed: true };
+}
+
+function recordFailedUnlockAttempt(req: any): void {
+  const fwd = req?.headers?.['x-forwarded-for'];
+  const ip = (Array.isArray(fwd) ? fwd[0] : String(fwd || req?.socket?.remoteAddress || 'unknown'))
+    .split(',')[0]
+    .trim()
+    .slice(0, 64);
+  const now = Date.now();
+  const entry = unlockAttemptTracker.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    unlockAttemptTracker.set(ip, { count: 1, resetAt: now + 10 * 60 * 1000 });
+  } else {
+    entry.count += 1;
+  }
+}
 
 let cachedJwks: { keys: Record<string, any>[]; fetchedAt: number } | null = null;
 
@@ -1106,6 +1141,45 @@ export default async function handler(req: any, res: any) {
         }
       }
 
+      // 0c. Public Website Storage Lock Status (?action=portal-lock-status) — never exposes unlock key or hash
+      if (queryAction === 'portal-lock-status') {
+        try {
+          const [lockRes, secretRes] = await Promise.all([
+            sbRest(cfg, 'portal_cloud_config?select=payload&id=eq.portal_lock_state&limit=1').catch(() => null),
+            sbRest(cfg, 'portal_cloud_config?select=id&id=eq.portal_lock_secret&limit=1').catch(() => null)
+          ]);
+          const lockRows = lockRes && lockRes.ok ? ((await lockRes.json().catch(() => [])) as Array<{ payload?: any }>) : [];
+          const raw = Array.isArray(lockRows) ? lockRows[0]?.payload : null;
+          const secretRows = secretRes && secretRes.ok ? ((await secretRes.json().catch(() => [])) as Array<{ id?: string }>) : [];
+          const hasUnlockKey = Boolean(getEnv('PORTAL_UNLOCK_KEY')) || (Array.isArray(secretRows) && secretRows.length > 0);
+
+          if (!raw || typeof raw !== 'object') {
+            return res.status(200).json({
+              success: true,
+              hasSavedState: false,
+              hasUnlockKey,
+              data: { locked: false }
+            });
+          }
+
+          return res.status(200).json({
+            success: true,
+            hasSavedState: true,
+            hasUnlockKey,
+            data: {
+              locked: Boolean(raw.locked),
+              title: clampStr(raw.title, 160),
+              message: clampStr(raw.message, 600),
+              supportContact: clampStr(raw.supportContact, 200),
+              storageUsedLabel: clampStr(raw.storageUsedLabel, 80),
+              updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null
+            }
+          });
+        } catch {
+          return res.status(200).json({ success: true, hasSavedState: false, hasUnlockKey: Boolean(getEnv('PORTAL_UNLOCK_KEY')), data: { locked: false } });
+        }
+      }
+
       // 1. Public single exam lookup (?action=exam&code=GYAN-4031)
       if (queryAction === 'exam') {
         const rawCode = req.query?.code || req.query?.id || '';
@@ -1526,6 +1600,74 @@ export default async function handler(req: any, res: any) {
           return res.status(502).json({ success: false, error: 'Failed to record exam attempt.' });
         }
         return res.status(200).json({ success: true, id: attemptId });
+      }
+
+      // ---- PUBLIC UNLOCK ROUTE: Unlock Website Storage Lock via Developer Renewal / API Key ----
+      if (action === 'unlock-portal') {
+        const rate = checkUnlockRateLimit(req);
+        if (!rate.allowed) {
+          return res.status(429).json({
+            success: false,
+            error: `Too many invalid key attempts. Please wait ${rate.retryAfterSec}s before trying again.`
+          });
+        }
+
+        const submittedKey = typeof body.unlockKey === 'string' ? body.unlockKey.trim() : '';
+        if (!submittedKey || submittedKey.length < 4 || submittedKey.length > 160) {
+          return res.status(400).json({ success: false, error: 'Please enter a valid renewal unlock key.' });
+        }
+
+        const envUnlockKey = getEnv('PORTAL_UNLOCK_KEY');
+        let matched = false;
+
+        if (envUnlockKey && timingSafeEqualStrings(submittedKey, envUnlockKey)) {
+          matched = true;
+        }
+
+        if (!matched) {
+          const secRes = await sbRest(cfg, 'portal_cloud_config?select=payload&id=eq.portal_lock_secret&limit=1').catch(() => null);
+          if (secRes && secRes.ok) {
+            const secRows = (await secRes.json().catch(() => [])) as Array<{ payload?: { unlockKeyHash?: string } }>;
+            const storedHash = Array.isArray(secRows) ? secRows[0]?.payload?.unlockKeyHash : '';
+            if (typeof storedHash === 'string' && storedHash.startsWith('pbkdf2$')) {
+              matched = await verifyPasscodePbkdf2(submittedKey, storedHash);
+            }
+          }
+        }
+
+        if (!matched) {
+          recordFailedUnlockAttempt(req);
+          return res.status(401).json({ success: false, error: 'Invalid renewal unlock key. Please verify your key and retry.' });
+        }
+
+        // Valid key: unlock portal_lock_state across all devices immediately
+        const prevRes = await sbRest(cfg, 'portal_cloud_config?select=payload&id=eq.portal_lock_state&limit=1').catch(() => null);
+        const prevRows = prevRes && prevRes.ok ? ((await prevRes.json().catch(() => [])) as Array<{ payload?: any }>) : [];
+        const prevState = Array.isArray(prevRows) && prevRows[0]?.payload && typeof prevRows[0].payload === 'object'
+          ? prevRows[0].payload
+          : {};
+
+        const unlockedState = {
+          ...prevState,
+          locked: false,
+          updatedAt: new Date().toISOString()
+        };
+
+        const upRes = await sbRest(cfg, 'portal_cloud_config?on_conflict=id', {
+          method: 'POST',
+          prefer: 'resolution=merge-duplicates,return=minimal',
+          body: {
+            id: 'portal_lock_state',
+            is_public: true,
+            payload: unlockedState,
+            updated_at: unlockedState.updatedAt
+          }
+        });
+        if (!upRes.ok) {
+          return res.status(502).json({ success: false, error: 'Key verified, but failed to update cloud lock status. Please retry.' });
+        }
+
+        return res.status(200).json({ success: true, state: unlockedState });
       }
 
       // ---- ADMIN SESSION AUTH ROUTES (No per-device Google login needed!) ----
@@ -2346,6 +2488,106 @@ export default async function handler(req: any, res: any) {
           return res.status(502).json({ success: false, error: 'Failed to update file metadata.' });
         }
         return res.status(200).json({ success: true, name: parsedName.displayName, folder });
+      }
+
+      // 13. Admin Hidden Website Storage Lock & Renewal Key Control
+      if (action === 'set-portal-lock') {
+        const locked = Boolean(body.locked);
+        const title =
+          clampStr(body.title, 160).trim() || 'Storage Limit Reached — Renewal Required';
+        const message =
+          clampStr(body.message, 600).trim() ||
+          'Your allocated cloud storage plan has reached 100% capacity. Portal access, online exams, and admin services are temporarily paused until your storage plan is renewed.';
+        const supportContact = clampStr(body.supportContact, 200).trim();
+        const storageUsedLabel = clampStr(body.storageUsedLabel, 80).trim() || '1 TB of 1 TB Used (100% Full)';
+        const rawNewKey = typeof body.unlockKey === 'string' ? body.unlockKey.trim() : '';
+
+        if (rawNewKey && (rawNewKey.length < 6 || rawNewKey.length > 160)) {
+          return res.status(400).json({
+            success: false,
+            error: 'Renewal unlock key must be between 6 and 160 characters.'
+          });
+        }
+
+        const nowIso = new Date().toISOString();
+        let hasKeyInCloud = Boolean(getEnv('PORTAL_UNLOCK_KEY'));
+
+        if (rawNewKey) {
+          const unlockKeyHash = await hashPasscodePbkdf2(rawNewKey);
+          const secUp = await sbRest(cfg, 'portal_cloud_config?on_conflict=id', {
+            method: 'POST',
+            prefer: 'resolution=merge-duplicates,return=minimal',
+            body: {
+              id: 'portal_lock_secret',
+              is_public: false,
+              payload: {
+                unlockKeyHash,
+                updatedBy: authCheck.email,
+                updatedAt: nowIso
+              },
+              updated_at: nowIso
+            }
+          });
+          if (!secUp.ok) {
+            return res.status(502).json({
+              success: false,
+              error: 'Failed to store renewal unlock key securely in cloud.'
+            });
+          }
+          hasKeyInCloud = true;
+        } else if (!hasKeyInCloud) {
+          const existingSec = await sbRest(cfg, 'portal_cloud_config?select=id&id=eq.portal_lock_secret&limit=1').catch(() => null);
+          const secRows = existingSec && existingSec.ok ? ((await existingSec.json().catch(() => [])) as any[]) : [];
+          hasKeyInCloud = Array.isArray(secRows) && secRows.length > 0;
+        }
+
+        if (locked && !hasKeyInCloud) {
+          return res.status(400).json({
+            success: false,
+            error: 'Please set a Renewal Unlock Key before locking the website so it can be unlocked later.'
+          });
+        }
+
+        const statePayload = {
+          locked,
+          title,
+          message,
+          supportContact,
+          storageUsedLabel,
+          updatedBy: authCheck.email,
+          updatedAt: nowIso
+        };
+
+        const upRes = await sbRest(cfg, 'portal_cloud_config?on_conflict=id', {
+          method: 'POST',
+          prefer: 'resolution=merge-duplicates,return=minimal',
+          body: {
+            id: 'portal_lock_state',
+            is_public: true,
+            payload: statePayload,
+            updated_at: nowIso
+          }
+        });
+        if (!upRes.ok) {
+          const detail = await upRes.text().catch(() => '');
+          return res.status(502).json({
+            success: false,
+            error: `Could not update website lock status in cloud (${upRes.status}): ${detail.slice(0, 120)}`
+          });
+        }
+
+        return res.status(200).json({
+          success: true,
+          hasUnlockKey: hasKeyInCloud,
+          state: {
+            locked: statePayload.locked,
+            title: statePayload.title,
+            message: statePayload.message,
+            supportContact: statePayload.supportContact,
+            storageUsedLabel: statePayload.storageUsedLabel,
+            updatedAt: statePayload.updatedAt
+          }
+        });
       }
 
       return res.status(400).json({ success: false, error: 'Unsupported POST action.' });

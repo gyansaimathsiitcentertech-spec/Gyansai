@@ -775,22 +775,38 @@ export const CloudStorageView: React.FC = () => {
                 />
               </div>
 
-              <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-100">
+              <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100">
                 <button
                   type="button"
-                  onClick={() => setStorageEditorOpen(false)}
                   disabled={savingStorageCfg}
-                  className="px-3.5 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
+                  onClick={() => {
+                    setStorageEditorOpen(false);
+                    try {
+                      window.dispatchEvent(new CustomEvent('gyansai-open-website-lock-modal'));
+                    } catch {}
+                  }}
+                  className="px-3 py-2 bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 rounded-lg text-xs font-semibold cursor-pointer"
                 >
-                  Cancel
+                  Website Lock...
                 </button>
-                <button
-                  type="submit"
-                  disabled={savingStorageCfg}
-                  className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 text-white rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-60"
-                >
-                  {savingStorageCfg ? 'Applying...' : 'Apply Storage'}
-                </button>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setStorageEditorOpen(false)}
+                    disabled={savingStorageCfg}
+                    className="px-3.5 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingStorageCfg}
+                    className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 text-white rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-60"
+                  >
+                    {savingStorageCfg ? 'Applying...' : 'Apply Storage'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>
