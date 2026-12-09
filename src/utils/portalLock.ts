@@ -8,6 +8,7 @@ import {
 import {
   fetchPortalLockFromFirestore,
   fetchPortalLockKeyHashFromFirestore,
+  subscribePortalLockFromFirestore,
   syncPortalLockToFirestore
 } from './firestoreSync';
 
@@ -21,15 +22,15 @@ export interface PortalLockState {
 }
 
 export const PORTAL_LOCK_EVENT = 'gyansai-portal-lock-changed';
-const LOCAL_LOCK_STATE_KEY = 'gyansai_portal_lock_state_v3';
+const LOCAL_LOCK_STATE_KEY = 'gyansai_portal_lock_state_v4';
 const LOCAL_LOCK_SECRET_KEY = 'gyansai_portal_lock_secret_v1';
-const MIN_ACTIVE_LOCK_REVISION = 3;
+const MIN_ACTIVE_LOCK_REVISION = 4;
 // One-way salted SHA-256 hash of the active Renewal Unlock Key (never stored in plain text)
 const ACTIVE_RENEWAL_KEY_HASH =
   'sha256$25232d4c4d3a90071e5896c7$b294a30c9d1eab149fb56527d5b97160770503c2fc8213bdf3b0c507cc69e514';
 
 export const DEFAULT_PORTAL_LOCK_STATE: PortalLockState = {
-  locked: true,
+  locked: false,
   title: 'Storage Limit Reached — Plan Renewal Required',
   message:
     'Your allocated 1 TB cloud storage plan has reached 100% capacity. Website access, online exams, and admin services are temporarily paused until your storage plan is renewed.',
@@ -222,6 +223,52 @@ export async function syncPortalLockStateFromCloud(): Promise<{
   return { state: best, hasUnlockKey };
 }
 
+export function subscribeToLivePortalLock(
+  onStateChange: (state: PortalLockState) => void
+): () => void {
+  const unsubFirestore = subscribePortalLockFromFirestore(fsRecord => {
+    const normalized = normalizeLockState(fsRecord);
+    if (!normalized) return;
+    const current = readLocalPortalLockState();
+    if (current.updatedAt === 0 || normalized.updatedAt >= current.updatedAt) {
+      persistLocalPortalLockState(normalized);
+      onStateChange(normalized);
+    }
+  });
+
+  // Also check Supabase live when tab is visible if Supabase cloud backend is active
+  let intervalId: number | null = null;
+  let active = true;
+  isSupabaseCloudEnabled()
+    .then(enabled => {
+      if (!enabled || !active) return;
+      intervalId = window.setInterval(() => {
+        if (document.visibilityState !== 'visible') return;
+        supabaseFetchPortalLockStatus()
+          .then(cloud => {
+            if (!cloud || !cloud.hasSavedState) return;
+            const normalized = normalizeLockState(cloud.state);
+            if (!normalized) return;
+            const current = readLocalPortalLockState();
+            if (current.updatedAt === 0 || normalized.updatedAt > current.updatedAt) {
+              persistLocalPortalLockState(normalized);
+              onStateChange(normalized);
+            }
+          })
+          .catch(() => {});
+      }, 15000);
+    })
+    .catch(() => {});
+
+  return () => {
+    active = false;
+    unsubFirestore();
+    if (intervalId !== null) {
+      window.clearInterval(intervalId);
+    }
+  };
+}
+
 export async function savePortalLockControl(params: {
   locked: boolean;
   title: string;
@@ -253,6 +300,7 @@ export async function savePortalLockControl(params: {
   }
 
   let syncedToCloud = false;
+  let supabaseErr = '';
   if (sbEnabled) {
     const res = await supabaseSetPortalLock({
       locked: params.locked,
@@ -264,12 +312,8 @@ export async function savePortalLockControl(params: {
     });
     if (res.success) {
       syncedToCloud = true;
-    } else if (params.locked && !cleanedKey && !hasAnyLocalOrFsKey) {
-      return {
-        success: false,
-        syncedToCloud: false,
-        error: res.error || 'Please enter or generate a Renewal Unlock Key before locking the website.'
-      };
+    } else {
+      supabaseErr = res.error || '';
     }
   }
 
@@ -287,12 +331,26 @@ export async function savePortalLockControl(params: {
     updatedAt: Date.now()
   };
 
-  // Sync to Firestore too so mobile devices see lock/unlock immediately even without Supabase
-  const fsSynced = await syncPortalLockToFirestore(
+  // Sync to Firestore via full SDK so mobile devices receive the lock in real time
+  const fsResult = await syncPortalLockToFirestore(
     { ...nextState, lockRevision: MIN_ACTIVE_LOCK_REVISION },
     localKeyHash
-  ).catch(() => false);
-  if (fsSynced) syncedToCloud = true;
+  ).catch(() => ({ ok: false, error: 'Firestore sync failed.' }));
+  if (fsResult.ok) {
+    syncedToCloud = true;
+  }
+
+  // Prevent locking ONLY this computer when cloud sync is disconnected (otherwise mobile devices won't lock!)
+  if (params.locked && !syncedToCloud) {
+    return {
+      success: false,
+      syncedToCloud: false,
+      error:
+        fsResult.error ||
+        supabaseErr ||
+        'Cloud Sync is not connected yet. Click "Connect Google Cloud Sync" above first so locking applies to all mobile and desktop devices.'
+    };
+  }
 
   persistLocalPortalLockState(nextState);
   return { success: true, syncedToCloud, state: nextState };

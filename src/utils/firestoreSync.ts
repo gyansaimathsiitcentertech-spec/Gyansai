@@ -16,6 +16,11 @@ import {
   collection as realtimeCollection,
   doc as realtimeDoc,
   getDoc as realtimeGetDoc,
+  getDocs as realtimeGetDocs,
+  setDoc as realtimeSetDoc,
+  updateDoc as realtimeUpdateDoc,
+  deleteDoc as realtimeDeleteDoc,
+  serverTimestamp as realtimeServerTimestamp,
   query as realtimeQuery,
   where as realtimeWhere,
   onSnapshot
@@ -1650,17 +1655,38 @@ export interface FirestorePortalLockRecord {
   updatedAt: number;
 }
 
+function parsePortalLockDocData(data: Record<string, any> | undefined): FirestorePortalLockRecord | null {
+  if (!data) return null;
+  const first = Array.isArray(data?.items) ? data.items[0] : null;
+  if (!first || typeof first !== 'object') return null;
+  const rev = Number(first.lockRevision);
+  if (!Number.isFinite(rev) || rev < 4) return null;
+  return {
+    locked: Boolean(first.locked),
+    lockRevision: rev,
+    title: typeof first.title === 'string' ? first.title.slice(0, 160) : '',
+    message: typeof first.message === 'string' ? first.message.slice(0, 600) : '',
+    supportContact: typeof first.supportContact === 'string' ? first.supportContact.slice(0, 200) : '',
+    storageUsedLabel: typeof first.storageUsedLabel === 'string' ? first.storageUsedLabel.slice(0, 80) : '',
+    updatedAt: Number.isFinite(Number(first.updatedAt)) ? Number(first.updatedAt) : 0
+  };
+}
+
 export async function syncPortalLockToFirestore(
   state: FirestorePortalLockRecord,
   unlockKeyHash?: string
-): Promise<boolean> {
-  if (!isVerifiedAdminSignedIn()) return false;
-  if (!isFirebaseGoogleAdminSignedIn() || !auth.currentUser) return false;
+): Promise<{ ok: boolean; error?: string }> {
+  if (!isFirebaseGoogleAdminSignedIn() || !auth.currentUser) {
+    return {
+      ok: false,
+      error: `Sign in with Google (${ADMIN_EMAIL}) first so Website Lock syncs to all mobile and desktop devices.`
+    };
+  }
   const uid = auth.currentUser.uid;
   try {
     const publicItem = {
       locked: Boolean(state.locked),
-      lockRevision: Math.max(3, Math.round(Number(state.lockRevision) || 3)),
+      lockRevision: Math.max(4, Math.round(Number(state.lockRevision) || 4)),
       title: clampString(state.title, 160),
       message: clampString(state.message, 600),
       supportContact: clampString(state.supportContact, 200),
@@ -1668,51 +1694,71 @@ export async function syncPortalLockToFirestore(
       updatedAt: Number.isFinite(state.updatedAt) ? state.updatedAt : Date.now()
     };
 
-    const ref = doc(db, 'portal_catalog', 'portal_lock');
-    const existingSnap = await getDoc(ref).catch(() => null);
+    const ref = realtimeDoc(realtimeDb, 'portal_catalog', 'portal_lock');
+    const existingSnap = await realtimeGetDoc(ref).catch(() => null);
     if (existingSnap && existingSnap.exists()) {
       const existingData = existingSnap.data();
       if (existingData?.createdByUid === uid) {
-        await updateDoc(ref, {
+        await realtimeUpdateDoc(ref, {
           isPublic: true,
           items: [publicItem],
-          updatedAt: serverTimestamp()
+          updatedAt: realtimeServerTimestamp()
         });
       } else {
-        await deleteDoc(ref).catch(() => {});
-        await setDoc(ref, {
+        await realtimeDeleteDoc(ref).catch(() => {});
+        await realtimeSetDoc(ref, {
           id: 'portal_lock',
           isPublic: true,
           items: [publicItem],
           createdByUid: uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp()
+          createdAt: realtimeServerTimestamp(),
+          updatedAt: realtimeServerTimestamp()
         });
       }
     } else {
-      await setDoc(ref, {
+      await realtimeSetDoc(ref, {
         id: 'portal_lock',
         isPublic: true,
         items: [publicItem],
         createdByUid: uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp()
+        createdAt: realtimeServerTimestamp(),
+        updatedAt: realtimeServerTimestamp()
       });
     }
 
     // Store salted unlock key hash strictly in admin-only workspace (never in public portal_catalog)
     if (unlockKeyHash && unlockKeyHash.startsWith('sha256$')) {
-      await syncAdminWorkspaceToFirestore('admin_security', {
-        securityConfig: {
-          portalLockKeyHash: clampString(unlockKeyHash, 200),
-          portalLockKeyUpdatedAt: Date.now()
+      const secRef = realtimeDoc(realtimeDb, 'admin_workspace', 'admin_security');
+      const secSnap = await realtimeGetDoc(secRef).catch(() => null);
+      const prevSec = secSnap && secSnap.exists() ? secSnap.data() : null;
+      const mergedSecConfig = {
+        ...(prevSec?.securityConfig && typeof prevSec.securityConfig === 'object' ? prevSec.securityConfig : {}),
+        portalLockKeyHash: clampString(unlockKeyHash, 200),
+        portalLockKeyUpdatedAt: Date.now()
+      };
+      if (prevSec && prevSec.createdByUid === uid) {
+        await realtimeUpdateDoc(secRef, {
+          securityConfig: mergedSecConfig,
+          updatedAt: realtimeServerTimestamp()
+        }).catch(() => {});
+      } else {
+        if (prevSec && prevSec.createdByUid !== uid) {
+          await realtimeDeleteDoc(secRef).catch(() => {});
         }
-      }).catch(() => {});
+        await realtimeSetDoc(secRef, {
+          id: 'admin_security',
+          securityConfig: mergedSecConfig,
+          createdByUid: uid,
+          createdAt: realtimeServerTimestamp(),
+          updatedAt: realtimeServerTimestamp()
+        }).catch(() => {});
+      }
     }
 
-    return true;
-  } catch {
-    return false;
+    return { ok: true };
+  } catch (error) {
+    const info = classifyFirestoreSyncError(error);
+    return { ok: false, error: info.userMessage || info.rawMessage || 'Could not sync website lock to cloud.' };
   }
 }
 
@@ -1721,25 +1767,44 @@ export async function fetchPortalLockFromFirestore(): Promise<FirestorePortalLoc
     return null;
   }
   try {
-    // Use full Firestore SDK (long-polling + offline cache) instead of firestore/lite REST fetch
-    const snap = await realtimeGetDoc(realtimeDoc(realtimeDb, 'portal_catalog', 'portal_lock'));
-    if (!snap.exists()) return null;
-    const data = snap.data();
-    const first = Array.isArray(data?.items) ? data.items[0] : null;
-    if (!first || typeof first !== 'object') return null;
-    const rev = Number(first.lockRevision);
-    if (!Number.isFinite(rev) || rev < 3) return null;
-    return {
-      locked: Boolean(first.locked),
-      lockRevision: rev,
-      title: typeof first.title === 'string' ? first.title.slice(0, 160) : '',
-      message: typeof first.message === 'string' ? first.message.slice(0, 600) : '',
-      supportContact: typeof first.supportContact === 'string' ? first.supportContact.slice(0, 200) : '',
-      storageUsedLabel: typeof first.storageUsedLabel === 'string' ? first.storageUsedLabel.slice(0, 80) : '',
-      updatedAt: Number.isFinite(Number(first.updatedAt)) ? Number(first.updatedAt) : 0
-    };
+    // Query public portal_catalog list so non-existent portal_lock never triggers permission-denied on mobile
+    const q = realtimeQuery(
+      realtimeCollection(realtimeDb, 'portal_catalog'),
+      realtimeWhere('isPublic', '==', true)
+    );
+    const snap = await realtimeGetDocs(q);
+    const lockDoc = snap.docs.find(d => d.id === 'portal_lock' || d.data()?.id === 'portal_lock');
+    if (!lockDoc) return null;
+    return parsePortalLockDocData(lockDoc.data());
   } catch {
     return null;
+  }
+}
+
+export function subscribePortalLockFromFirestore(
+  onUpdate: (record: FirestorePortalLockRecord) => void
+): () => void {
+  try {
+    const q = realtimeQuery(
+      realtimeCollection(realtimeDb, 'portal_catalog'),
+      realtimeWhere('isPublic', '==', true)
+    );
+    return onSnapshot(
+      q,
+      snap => {
+        const lockDoc = snap.docs.find(d => d.id === 'portal_lock' || d.data()?.id === 'portal_lock');
+        if (!lockDoc) return;
+        const parsed = parsePortalLockDocData(lockDoc.data());
+        if (parsed) {
+          onUpdate(parsed);
+        }
+      },
+      () => {
+        // Silently ignore transient listener hiccups; focus/visibility sync handles recovery
+      }
+    );
+  } catch {
+    return () => {};
   }
 }
 

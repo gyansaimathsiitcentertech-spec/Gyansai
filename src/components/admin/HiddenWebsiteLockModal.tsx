@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { Lock, KeyRound, Copy, Check, RefreshCw, X, AlertTriangle, ShieldCheck } from 'lucide-react';
+import { Lock, KeyRound, Copy, Check, RefreshCw, X, AlertTriangle, ShieldCheck, Cloud } from 'lucide-react';
 import { usePortal } from '../../context/PortalContext';
 import { copyTextToClipboard } from '../../utils/examShare';
+import { isCloudSessionActive } from '../../utils/supabaseApi';
 import {
   DEFAULT_PORTAL_LOCK_STATE,
   generateRenewalUnlockKey,
@@ -16,7 +17,9 @@ interface HiddenWebsiteLockModalProps {
 }
 
 export const HiddenWebsiteLockModal: React.FC<HiddenWebsiteLockModalProps> = ({ open, onClose }) => {
-  const { showToast } = usePortal();
+  const { showToast, firebaseAdminEmail, signInAdminWithGoogle } = usePortal();
+  const [connectingCloud, setConnectingCloud] = useState(false);
+  const isCloudReady = Boolean(firebaseAdminEmail) || isCloudSessionActive();
 
   const [title, setTitle] = useState(DEFAULT_PORTAL_LOCK_STATE.title);
   const [message, setMessage] = useState(DEFAULT_PORTAL_LOCK_STATE.message);
@@ -126,12 +129,28 @@ export const HiddenWebsiteLockModal: React.FC<HiddenWebsiteLockModalProps> = ({ 
       }
       showToast(
         unlockKeyInput.trim()
-          ? 'Website locked! Your Renewal Unlock Key has been copied to your clipboard.'
-          : 'Website locked with Out-of-Storage renewal notice.'
+          ? 'Website locked across all mobile & desktop devices! Renewal Unlock Key copied.'
+          : 'Website locked across all mobile & desktop devices.'
       );
       onClose();
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleConnectCloud = async () => {
+    if (connectingCloud) return;
+    setErrorMsg('');
+    setConnectingCloud(true);
+    try {
+      const res = await signInAdminWithGoogle();
+      if (!res.success && res.error) {
+        setErrorMsg(res.error);
+      } else if (res.success) {
+        showToast('Cloud Sync connected! Website Lock will now sync live to all mobile & desktop devices.');
+      }
+    } finally {
+      setConnectingCloud(false);
     }
   };
 
@@ -165,6 +184,33 @@ export const HiddenWebsiteLockModal: React.FC<HiddenWebsiteLockModalProps> = ({ 
         </div>
 
         <form onSubmit={handleLockEntireWebsite} className="p-4 sm:p-5 space-y-4 overflow-y-auto">
+          {/* Live Mobile + Desktop Cloud Sync Status */}
+          {isCloudReady ? (
+            <div className="px-3 py-2.5 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center gap-2 text-xs text-emerald-900">
+              <Cloud className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span>
+                <strong>Cloud Sync Active</strong> — Locking will apply instantly on all mobile &amp; desktop devices.
+              </span>
+            </div>
+          ) : (
+            <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-amber-950">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <span>
+                  <strong>Connect Cloud Sync first</strong> so locking shows on mobile phones and all other devices.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleConnectCloud}
+                disabled={connectingCloud}
+                className="px-3 py-1.5 bg-[#002FA7] hover:bg-blue-800 text-white rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer disabled:opacity-60 touch-manipulation shrink-0"
+              >
+                {connectingCloud ? 'Connecting...' : 'Connect Google Sync'}
+              </button>
+            </div>
+          )}
+
           {errorMsg && (
             <div className="px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
               {errorMsg}

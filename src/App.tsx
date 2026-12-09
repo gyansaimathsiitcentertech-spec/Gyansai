@@ -25,6 +25,7 @@ import {
   PORTAL_LOCK_EVENT,
   PortalLockState,
   readLocalPortalLockState,
+  subscribeToLivePortalLock,
   syncPortalLockStateFromCloud
 } from './utils/portalLock';
 import { Lock, Eye, EyeOff, AlertTriangle } from 'lucide-react';
@@ -268,6 +269,10 @@ const PortalMainContent: React.FC = () => {
       }
     };
 
+    const unsubLiveLock = subscribeToLivePortalLock(nextState => {
+      if (active) setPortalLock(nextState);
+    });
+
     window.addEventListener(PORTAL_LOCK_EVENT, onLockChanged);
     window.addEventListener('gyansai-open-website-lock-modal', onOpenHiddenLockModal);
     window.addEventListener('keydown', onKeyDown);
@@ -275,6 +280,7 @@ const PortalMainContent: React.FC = () => {
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       active = false;
+      unsubLiveLock();
       window.removeEventListener(PORTAL_LOCK_EVENT, onLockChanged);
       window.removeEventListener('gyansai-open-website-lock-modal', onOpenHiddenLockModal);
       window.removeEventListener('keydown', onKeyDown);
