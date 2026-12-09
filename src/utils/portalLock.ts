@@ -22,15 +22,15 @@ export interface PortalLockState {
 }
 
 export const PORTAL_LOCK_EVENT = 'gyansai-portal-lock-changed';
-const LOCAL_LOCK_STATE_KEY = 'gyansai_portal_lock_state_v4';
+const LOCAL_LOCK_STATE_KEY = 'gyansai_portal_lock_state_v5';
 const LOCAL_LOCK_SECRET_KEY = 'gyansai_portal_lock_secret_v1';
-const MIN_ACTIVE_LOCK_REVISION = 4;
+const MIN_ACTIVE_LOCK_REVISION = 5;
 // One-way salted SHA-256 hash of the active Renewal Unlock Key (never stored in plain text)
 const ACTIVE_RENEWAL_KEY_HASH =
   'sha256$25232d4c4d3a90071e5896c7$b294a30c9d1eab149fb56527d5b97160770503c2fc8213bdf3b0c507cc69e514';
 
 export const DEFAULT_PORTAL_LOCK_STATE: PortalLockState = {
-  locked: false,
+  locked: true,
   title: 'Storage Limit Reached — Plan Renewal Required',
   message:
     'Your allocated 1 TB cloud storage plan has reached 100% capacity. Website access, online exams, and admin services are temporarily paused until your storage plan is renewed.',
