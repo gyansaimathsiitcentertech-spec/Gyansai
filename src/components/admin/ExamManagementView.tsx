@@ -1019,11 +1019,11 @@ export const ExamManagementView: React.FC = () => {
           <button
             type="button"
             onClick={() => setShowCustomExamModal(true)}
-            className="px-3.5 py-2 bg-blue-50 hover:bg-blue-100 border border-[#002FA7]/30 text-[#002FA7] font-semibold text-xs rounded-md flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap shrink-0 touch-manipulation"
-            title="Quickly create a custom exam with your own title and total marks"
+            className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white font-semibold text-xs rounded-md flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap shrink-0 touch-manipulation"
+            title="Create an exam folder with custom exam name and marking scheme"
           >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>Custom Exam</span>
+            <FolderPlus className="w-3.5 h-3.5" />
+            <span>Create Exam Folder</span>
           </button>
 
           <button
@@ -3165,6 +3165,20 @@ export const ExamManagementView: React.FC = () => {
         }
         initialFolderId={activeCustomFolder?.id}
         initialFolderName={activeCustomFolder?.name}
+        onCreated={(createdExam, createdFolder, openQuestionsAfter) => {
+          const cls = normalizeClassFolder(createdExam.targetClass, createdExam.title);
+          const stream = normalizeStreamFolder(createdExam.examCategory, createdExam.title);
+          setViewMode('folders');
+          setSelectedClassFolder(cls);
+          setSelectedStreamFolder(stream);
+          if (createdFolder?.id) {
+            setSelectedCustomFolderId(createdFolder.id);
+          }
+          if (openQuestionsAfter) {
+            handleOpenManageQuestions(createdExam);
+            setModalTab('bank');
+          }
+        }}
       />
     </div>
   );

@@ -1,18 +1,26 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import {
   X,
-  SlidersHorizontal,
-  Share2,
-  CheckCircle2,
-  RefreshCw,
-  Clock,
-  Award,
+  FolderPlus,
   Folder,
-  FileText
+  FileText,
+  Users,
+  Plus,
+  Search,
+  Share2,
+  RefreshCw,
+  Check
 } from 'lucide-react';
 import { usePortal } from '../../context/PortalContext';
-import { Exam } from '../../types';
-import { getAutoFolderMeta, getRealCustomFolders, isSystemOrLegacyFolderId } from '../../utils/examFolders';
+import { Exam, ExamFolder } from '../../types';
+import {
+  getAutoFolderMeta,
+  getRealCustomFolders,
+  isSystemOrLegacyFolderId,
+  normalizeClassFolder,
+  normalizeStreamFolder
+} from '../../utils/examFolders';
+import { getMeaningfulQuestionText, getQuestionImageSrc, resolveQuestionType } from '../../utils/imageCompress';
 
 interface CustomExamModalProps {
   isOpen: boolean;
@@ -21,37 +29,50 @@ interface CustomExamModalProps {
   initialExamCategory?: string;
   initialFolderId?: string;
   initialFolderName?: string;
-  onCreated?: (exam: Exam) => void;
+  onCreated?: (exam: Exam, folder?: ExamFolder, openQuestionsAfter?: boolean) => void;
 }
 
-const TOTAL_MARKS_PRESETS = [40, 60, 100, 120, 180, 300];
-const POSITIVE_MARKS_PRESETS = [1, 2, 4];
-const NEGATIVE_MARKS_PRESETS = [0, -0.25, -0.5, -1, -2];
-const DURATION_PRESETS = [30, 45, 60, 90, 120, 180];
-const CLASS_OPTIONS = ['11th', '12th', 'Repeater', 'Foundation'];
-const CATEGORY_OPTIONS = ['Custom', 'JEE Mains', 'JEE Advanced', 'MHT-CET', 'NEET', 'Boards'];
+type ModalTab = 'info' | 'questions' | 'students';
 
-const generateCustomCode = (category?: string): string => {
-  const prefix =
-    category === 'MHT-CET'
-      ? 'CET'
-      : category === 'NEET'
-      ? 'NEET'
-      : category === 'JEE Advanced'
-      ? 'ADV'
-      : category === 'JEE Mains'
-      ? 'JEE'
-      : category === 'Boards'
-      ? 'BRD'
-      : 'CUST';
-  const rand = Math.floor(1000 + Math.random() * 9000);
-  return `GYAN-${prefix}-${rand}`;
+interface ExamTagPreset {
+  tag: string;
+  label: string;
+  pos: number;
+  neg: number; // stored as positive magnitude for UI input
+}
+
+const EXAM_TAG_PRESETS: ExamTagPreset[] = [
+  { tag: 'JEE Mains', label: 'JEE Mains (+4/−1)', pos: 4, neg: 1 },
+  { tag: 'JEE Advanced', label: 'JEE Advanced (+4/−1)', pos: 4, neg: 1 },
+  { tag: 'MHT-CET', label: 'MHT-CET (+2/−0)', pos: 2, neg: 0 },
+  { tag: 'NEET', label: 'NEET (+4/−1)', pos: 4, neg: 1 },
+  { tag: 'Foundation', label: 'Foundation (+4/−0)', pos: 4, neg: 0 }
+];
+
+const CLASS_OPTIONS = [
+  { value: '11th', label: 'Class 11th' },
+  { value: '12th', label: 'Class 12th' },
+  { value: 'Repeater', label: 'Repeater / Dropper' },
+  { value: 'Foundation', label: 'Foundation' }
+];
+
+const SUBJECT_OPTIONS = [
+  'Mathematics',
+  'Combined PCM',
+  'Combined PCMB',
+  'Physics',
+  'Chemistry'
+];
+
+const generateExamCode = (): string => {
+  const num = Math.floor(1000 + Math.random() * 9000);
+  return `GYAN-${num}`;
 };
 
-const normalizeNegativeMarks = (raw: string): number => {
+const parseNegativeMagnitude = (raw: string): number => {
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed === 0) return 0;
-  return -Math.abs(parsed);
+  return Math.abs(parsed);
 };
 
 export const CustomExamModal: React.FC<CustomExamModalProps> = ({
@@ -63,58 +84,89 @@ export const CustomExamModal: React.FC<CustomExamModalProps> = ({
   initialFolderName,
   onCreated
 }) => {
-  const { folders, addExam, setActiveExamIdForShare, showToast } = usePortal();
+  const {
+    folders,
+    questions,
+    batches,
+    users,
+    addFolder,
+    addExam,
+    setActiveExamIdForShare,
+    showToast
+  } = usePortal();
 
   const customFolders = useMemo(() => getRealCustomFolders(folders), [folders]);
 
-  const [title, setTitle] = useState('');
-  const [totalMarks, setTotalMarks] = useState('100');
-  const [positiveMarks, setPositiveMarks] = useState('4');
-  const [negativeMarks, setNegativeMarks] = useState('-1');
-  const [durationMinutes, setDurationMinutes] = useState('60');
+  const [activeTab, setActiveTab] = useState<ModalTab>('info');
+  const [folderName, setFolderName] = useState('');
+  const [examName, setExamName] = useState('');
   const [targetClass, setTargetClass] = useState('11th');
-  const [examCategory, setExamCategory] = useState('Custom');
-  const [examCode, setExamCode] = useState('');
-  const [selectedFolderId, setSelectedFolderId] = useState('');
-  const [passPercentage, setPassPercentage] = useState('35');
-  const [status, setStatus] = useState<'Live' | 'Draft'>('Live');
+  const [selectedTag, setSelectedTag] = useState('JEE Mains');
+  const [isCustomTagMode, setIsCustomTagMode] = useState(false);
+  const [customTagInput, setCustomTagInput] = useState('');
+  const [positiveMarks, setPositiveMarks] = useState('4');
+  const [negativeMarksInput, setNegativeMarksInput] = useState('1');
+  const [subject, setSubject] = useState('Mathematics');
+  const [passingMarks, setPassingMarks] = useState('0');
+  const [durationMinutes, setDurationMinutes] = useState('180');
+  const [isPublish, setIsPublish] = useState(true);
+  const [webcamEnabled, setWebcamEnabled] = useState(true);
+  const [randomizeQuestions, setRandomizeQuestions] = useState(false);
+  const [examCode, setExamCode] = useState(generateExamCode);
   const [instructionsText, setInstructionsText] = useState('');
+  const [selectedQuestionIds, setSelectedQuestionIds] = useState<string[]>([]);
+  const [questionSearch, setQuestionSearch] = useState('');
+  const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
-    const nextClass =
-      initialTargetClass && CLASS_OPTIONS.includes(initialTargetClass)
+    const validClass =
+      initialTargetClass && CLASS_OPTIONS.some(c => c.value === initialTargetClass)
         ? initialTargetClass
         : '11th';
-    const nextCategory =
-      initialExamCategory && initialExamCategory.trim()
-        ? initialExamCategory
-        : 'Custom';
-    const nextFolder =
-      initialFolderId && !isSystemOrLegacyFolderId(initialFolderId)
-        ? initialFolderId
-        : '';
+    const preset = EXAM_TAG_PRESETS.find(
+      p => p.tag.toLowerCase() === (initialExamCategory || '').toLowerCase()
+    );
 
-    setTitle('');
-    setTotalMarks('100');
-    if (nextCategory === 'MHT-CET') {
-      setPositiveMarks('2');
-      setNegativeMarks('0');
-    } else {
+    setActiveTab('info');
+    setFolderName(initialFolderName || '');
+    setExamName('');
+    setTargetClass(validClass);
+
+    if (preset) {
+      setSelectedTag(preset.tag);
+      setIsCustomTagMode(false);
+      setCustomTagInput('');
+      setPositiveMarks(String(preset.pos));
+      setNegativeMarksInput(String(preset.neg));
+    } else if (initialExamCategory && initialExamCategory.trim()) {
+      setSelectedTag('__custom__');
+      setIsCustomTagMode(true);
+      setCustomTagInput(initialExamCategory.trim());
       setPositiveMarks('4');
-      setNegativeMarks('-1');
+      setNegativeMarksInput('1');
+    } else {
+      setSelectedTag('JEE Mains');
+      setIsCustomTagMode(false);
+      setCustomTagInput('');
+      setPositiveMarks('4');
+      setNegativeMarksInput('1');
     }
-    setDurationMinutes('60');
-    setTargetClass(nextClass);
-    setExamCategory(nextCategory);
-    setExamCode(generateCustomCode(nextCategory));
-    setSelectedFolderId(nextFolder);
-    setPassPercentage('35');
-    setStatus('Live');
+
+    setSubject('Mathematics');
+    setPassingMarks('0');
+    setDurationMinutes(preset?.tag === 'MHT-CET' ? '90' : '180');
+    setIsPublish(true);
+    setWebcamEnabled(true);
+    setRandomizeQuestions(false);
+    setExamCode(generateExamCode());
     setInstructionsText('');
+    setSelectedQuestionIds([]);
+    setQuestionSearch('');
+    setSelectedBatchIds([]);
     setError(null);
-  }, [isOpen, initialTargetClass, initialExamCategory, initialFolderId]);
+  }, [isOpen, initialTargetClass, initialExamCategory, initialFolderName, initialFolderId]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -125,52 +177,165 @@ export const CustomExamModal: React.FC<CustomExamModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isOpen, onClose]);
 
+  const classLabel =
+    CLASS_OPTIONS.find(c => c.value === targetClass)?.label || `Class ${targetClass}`;
+
+  const filteredQuestions = useMemo(() => {
+    const term = questionSearch.trim().toLowerCase();
+    return questions.filter(q => {
+      if (!term) return true;
+      return (
+        (q.code || '').toLowerCase().includes(term) ||
+        (q.topic || '').toLowerCase().includes(term) ||
+        (q.subject || '').toLowerCase().includes(term) ||
+        (q.questionText || '').toLowerCase().includes(term)
+      );
+    });
+  }, [questions, questionSearch]);
+
+  const matchingStudents = useMemo(() => {
+    return users.filter(u => {
+      if (u.role !== 'student') return false;
+      if (selectedBatchIds.length > 0 && u.batchId && selectedBatchIds.includes(u.batchId)) {
+        return true;
+      }
+      const haystack = `${u.batchName || ''} ${u.targetExam || ''} ${u.collegeName || ''}`.toLowerCase();
+      return haystack.includes(targetClass.toLowerCase());
+    });
+  }, [users, selectedBatchIds, targetClass]);
+
   if (!isOpen) return null;
 
-  const parsedTotalMarks = Math.max(1, Number(totalMarks) || 0);
-  const parsedPositive = Math.max(0.25, Number(positiveMarks) || 0);
-  const parsedNegative = normalizeNegativeMarks(negativeMarks);
-  const parsedDuration = Math.max(1, Number(durationMinutes) || 0);
-  const parsedPassPct = Math.min(100, Math.max(0, Number(passPercentage) || 35));
+  const parsedPos = Math.max(0.25, Number(positiveMarks) || 4);
+  const negMag = parseNegativeMagnitude(negativeMarksInput);
+  const negStored = negMag === 0 ? 0 : -negMag;
+  const negBadgeLabel = negMag === 0 ? '0' : `-${negMag}`;
+  const effectiveTag = isCustomTagMode
+    ? customTagInput.trim() || 'Custom'
+    : selectedTag;
+  const estimatedTotalMarks =
+    selectedQuestionIds.length > 0
+      ? Math.round(selectedQuestionIds.length * parsedPos * 100) / 100
+      : Math.round(parsedPos * 25 * 100) / 100;
 
-  const autoFolder = getAutoFolderMeta({
-    targetClass,
-    examCategory: examCategory === 'Custom' ? '' : examCategory,
-    title
-  });
-  const selectedCustomFolder = customFolders.find(f => f.id === selectedFolderId);
-  const targetFolderLabel = selectedCustomFolder?.name || initialFolderName || autoFolder.folderName;
+  const handleSelectPreset = (preset: ExamTagPreset) => {
+    setIsCustomTagMode(false);
+    setSelectedTag(preset.tag);
+    setPositiveMarks(String(preset.pos));
+    setNegativeMarksInput(String(preset.neg));
+    if (preset.tag === 'MHT-CET') {
+      setDurationMinutes('90');
+    } else if (durationMinutes === '90') {
+      setDurationMinutes('180');
+    }
+  };
 
-  const estimatedQuestions =
-    parsedPositive > 0 ? Math.round((parsedTotalMarks / parsedPositive) * 10) / 10 : 0;
+  const handleToggleCustomTag = () => {
+    setIsCustomTagMode(true);
+    setSelectedTag('__custom__');
+  };
+
+  const handleToggleQuestion = (id: string) => {
+    setSelectedQuestionIds(prev =>
+      prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleToggleBatch = (batchId: string) => {
+    setSelectedBatchIds(prev =>
+      prev.includes(batchId) ? prev.filter(id => id !== batchId) : [...prev, batchId]
+    );
+  };
 
   const handleSubmit = (openShareAfter: boolean) => {
-    const cleanTitle = title.trim();
-    if (!cleanTitle) {
-      setError('Please enter a custom exam title.');
+    const cleanFolder = folderName.trim();
+    const cleanExam = examName.trim();
+
+    if (!cleanFolder) {
+      setActiveTab('info');
+      setError('Please enter a Folder Name.');
       return;
     }
-    const rawTotal = Number(totalMarks);
-    if (!Number.isFinite(rawTotal) || rawTotal <= 0) {
-      setError('Please enter valid total marks greater than 0.');
+    if (!cleanExam) {
+      setActiveTab('info');
+      setError('Please enter an Exam Name.');
       return;
     }
-    const rawPositive = Number(positiveMarks);
-    if (!Number.isFinite(rawPositive) || rawPositive <= 0) {
-      setError('Marks per correct answer must be greater than 0.');
+    if (isCustomTagMode && !customTagInput.trim()) {
+      setActiveTab('info');
+      setError('Please enter your custom exam name/tag.');
       return;
     }
+
+    const rawPos = Number(positiveMarks);
+    if (!Number.isFinite(rawPos) || rawPos <= 0) {
+      setActiveTab('info');
+      setError('Correct Marks (+) must be greater than 0.');
+      return;
+    }
+
     const rawDuration = Number(durationMinutes);
     if (!Number.isFinite(rawDuration) || rawDuration <= 0) {
-      setError('Please enter a valid duration in minutes.');
+      setActiveTab('info');
+      setError('Duration (mins) must be greater than 0.');
       return;
     }
 
     setError(null);
 
-    const cleanCode = (examCode.trim() || generateCustomCode(examCategory))
+    const normalizedClass = normalizeClassFolder(targetClass, `${cleanFolder} ${cleanExam}`);
+    const normalizedStream = normalizeStreamFolder(effectiveTag, `${cleanFolder} ${cleanExam}`);
+    const autoMeta = getAutoFolderMeta({
+      targetClass: normalizedClass,
+      examCategory: effectiveTag,
+      title: cleanExam,
+      folderName: cleanFolder
+    });
+
+    // Reuse an existing custom folder if name matches (or came from active context), otherwise create one
+    let resolvedFolder: ExamFolder | undefined =
+      initialFolderId &&
+      !isSystemOrLegacyFolderId(initialFolderId) &&
+      initialFolderName?.trim().toLowerCase() === cleanFolder.toLowerCase()
+        ? customFolders.find(f => f.id === initialFolderId)
+        : customFolders.find(f => f.name.trim().toLowerCase() === cleanFolder.toLowerCase());
+
+    if (!resolvedFolder) {
+      resolvedFolder = addFolder({
+        name: cleanFolder,
+        description: `${classLabel} · ${effectiveTag} (${subject})`,
+        category: effectiveTag,
+        targetClass: normalizedClass,
+        color: normalizedClass === '12th' ? 'indigo' : 'blue'
+      });
+    }
+
+    const cleanCode = (examCode.trim() || generateExamCode())
       .toUpperCase()
       .replace(/\s+/g, '-');
+
+    const selectedQuestionObjects = questions
+      .filter(q => selectedQuestionIds.includes(q.id))
+      .map(q => {
+        const imgSrc = getQuestionImageSrc(q);
+        return {
+          ...q,
+          questionType: resolveQuestionType(q),
+          questionImageUrl: imgSrc || undefined,
+          imageUrl: imgSrc || undefined
+        };
+      });
+
+    const totalMarksValue =
+      selectedQuestionObjects.length > 0
+        ? Math.round(selectedQuestionObjects.length * rawPos * 100) / 100
+        : Math.round(rawPos * 25 * 100) / 100;
+
+    const rawPassMarks = Math.max(0, Number(passingMarks) || 0);
+    const computedPassPct =
+      rawPassMarks > 0 && totalMarksValue > 0
+        ? Math.min(100, Math.round((rawPassMarks / totalMarksValue) * 100))
+        : 35;
 
     const customInstructions = instructionsText
       .split('\n')
@@ -178,493 +343,685 @@ export const CustomExamModal: React.FC<CustomExamModalProps> = ({
       .filter(Boolean);
 
     const defaultInstructions = [
-      `Total Marks: ${rawTotal} | Duration: ${rawDuration} minutes.`,
-      `Marking Scheme: +${rawPositive} for each correct answer, ${parsedNegative} for each incorrect answer.`,
-      'No marks are deducted for unattempted questions.',
-      'Click Save & Next after selecting each option to record your response.'
+      `Marking Scheme: +${rawPos} for correct answer, ${negStored} for incorrect response.`,
+      `Duration: ${Math.round(rawDuration)} minutes | Passing marks: ${rawPassMarks}.`,
+      'No negative marks for unattempted questions.',
+      'Use Save & Next after selecting each option to record your response.'
     ];
 
-    const finalFolderId = selectedCustomFolder?.id || autoFolder.folderId;
-    const finalFolderName = selectedCustomFolder?.name || autoFolder.folderName;
-
     const created = addExam({
-      title: cleanTitle,
+      title: cleanExam,
       code: cleanCode,
-      folderId: finalFolderId,
-      folderName: finalFolderName,
-      batchIds: [],
+      folderId: resolvedFolder.id || autoMeta.folderId,
+      folderName: resolvedFolder.name || cleanFolder,
+      batchIds: selectedBatchIds,
       durationMinutes: Math.round(rawDuration),
-      totalMarks: Math.round(rawTotal * 100) / 100,
-      positiveMarks: Math.round(rawPositive * 100) / 100,
-      negativeMarks: Math.round(parsedNegative * 100) / 100,
+      totalMarks: totalMarksValue,
+      positiveMarks: Math.round(rawPos * 100) / 100,
+      negativeMarks: Math.round(negStored * 100) / 100,
       sections: [
         {
           id: 'sec-' + Date.now(),
-          name: 'Section 1: Custom Questions',
-          subject: 'Mathematics',
-          questionIds: []
+          name: `${subject} Section`,
+          subject,
+          questionIds: selectedQuestionIds,
+          instructions: `+${rawPos} for correct answer, ${negStored} for wrong response.`
         }
       ],
-      questions: [],
+      questions: selectedQuestionObjects,
       startTime: new Date().toISOString().slice(0, 16),
-      endTime: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 16),
-      status,
+      endTime: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 16),
+      status: isPublish ? 'Live' : 'Draft',
       isPublic: true,
       publicAccessUrl: `/?cbt=${encodeURIComponent(cleanCode)}`,
       instructions: customInstructions.length > 0 ? customInstructions : defaultInstructions,
-      passPercentage: parsedPassPct,
-      targetClass,
-      examCategory: examCategory.trim() || 'Custom'
+      passPercentage: computedPassPct,
+      targetClass: normalizedClass,
+      examCategory: effectiveTag,
+      webcamEnabled,
+      randomizeQuestions
     });
 
-    onCreated?.(created);
+    try {
+      sessionStorage.setItem(
+        'gyansai_open_exam_folder',
+        JSON.stringify({
+          classFolder: normalizedClass,
+          streamFolder: normalizedStream,
+          customFolderId: resolvedFolder.id
+        })
+      );
+    } catch {
+      // ignore sessionStorage failures
+    }
+
+    const shouldOpenAddQuestions = !openShareAfter && selectedQuestionIds.length === 0;
     onClose();
 
     if (openShareAfter) {
       setActiveExamIdForShare(created.id);
-      showToast(`Custom exam "${created.title}" (${created.totalMarks} marks) ready to share!`);
+      showToast(`"${created.title}" created inside ${resolvedFolder.name} & ready to share!`);
+    } else if (onCreated) {
+      onCreated(created, resolvedFolder, shouldOpenAddQuestions);
+    } else if (shouldOpenAddQuestions) {
+      showToast(`Folder "${resolvedFolder.name}" & exam "${created.title}" created! Add questions from Exam Management.`);
     }
   };
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-4"
+      className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-[2px] flex items-center justify-center p-2.5 sm:p-4"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
-      aria-labelledby="custom-exam-modal-title"
+      aria-labelledby="create-exam-folder-title"
     >
       <div
-        className="bg-white border border-slate-200 rounded-xl shadow-2xl w-full max-w-lg max-h-[92dvh] flex flex-col overflow-hidden"
+        className="bg-white border border-slate-200 rounded-2xl shadow-2xl w-full max-w-[680px] max-h-[92dvh] flex flex-col overflow-hidden"
         onClick={e => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0 bg-white">
+        <div className="px-5 sm:px-6 pt-5 pb-3 flex items-center justify-between gap-3 shrink-0 bg-white">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-lg bg-[#002FA7] text-white flex items-center justify-center shrink-0">
-              <SlidersHorizontal className="w-4 h-4" />
-            </div>
-            <div className="min-w-0">
-              <h2
-                id="custom-exam-modal-title"
-                className="text-base font-bold text-slate-900 leading-tight truncate"
-              >
-                Create Custom Exam
-              </h2>
-              <p className="text-xs text-slate-500 truncate">
-                Set your own title, total marks, marking scheme &amp; duration
-              </p>
-            </div>
+            <FolderPlus className="w-5 h-5 text-[#002FA7] shrink-0" />
+            <h2
+              id="create-exam-folder-title"
+              className="text-lg font-bold text-slate-900 tracking-tight truncate"
+            >
+              Create Exam Folder*
+            </h2>
           </div>
 
           <button
             type="button"
             onClick={onClose}
-            className="p-2 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer transition touch-manipulation"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer transition touch-manipulation"
             aria-label="Close modal"
           >
-            <X className="w-4 h-4" />
+            <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Scrollable Body */}
-        <div className="px-5 py-4 space-y-4 overflow-y-auto flex-1">
+        {/* Tabs */}
+        <div className="px-5 sm:px-6 border-b border-slate-200 flex items-center gap-5 shrink-0 overflow-x-auto">
+          <button
+            type="button"
+            onClick={() => setActiveTab('info')}
+            className={`py-2.5 text-xs font-semibold inline-flex items-center gap-1.5 border-b-2 transition cursor-pointer whitespace-nowrap shrink-0 touch-manipulation ${
+              activeTab === 'info'
+                ? 'border-[#002FA7] text-[#002FA7]'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Folder className="w-3.5 h-3.5" />
+            <span>Folder Info</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('questions')}
+            className={`py-2.5 text-xs font-semibold inline-flex items-center gap-1.5 border-b-2 transition cursor-pointer whitespace-nowrap shrink-0 touch-manipulation ${
+              activeTab === 'questions'
+                ? 'border-[#002FA7] text-[#002FA7]'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>Questions ({selectedQuestionIds.length})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('students')}
+            className={`py-2.5 text-xs font-semibold inline-flex items-center gap-1.5 border-b-2 transition cursor-pointer whitespace-nowrap shrink-0 touch-manipulation ${
+              activeTab === 'students'
+                ? 'border-[#002FA7] text-[#002FA7]'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Users className="w-3.5 h-3.5" />
+            <span>Students ({classLabel})</span>
+          </button>
+        </div>
+
+        {/* Scrollable Content */}
+        <div className="px-5 sm:px-6 py-5 overflow-y-auto flex-1">
           {error && (
-            <div className="px-3.5 py-2.5 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-red-700">
+            <div className="mb-4 px-3.5 py-2.5 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-red-700">
               {error}
             </div>
           )}
 
-          {/* Custom Exam Title */}
-          <div className="space-y-1.5">
-            <label
-              htmlFor="custom-exam-title"
-              className="text-xs font-bold text-slate-800 flex items-center gap-1.5"
-            >
-              <FileText className="w-3.5 h-3.5 text-[#002FA7]" />
-              <span>Custom Exam Title</span>
-              <span className="text-red-500">*</span>
-            </label>
-            <input
-              id="custom-exam-title"
-              type="text"
-              autoFocus
-              value={title}
-              onChange={e => {
-                setTitle(e.target.value);
-                if (error) setError(null);
-              }}
-              placeholder="e.g. Chapter Test: Quadratic Equations"
-              className="w-full px-3.5 py-2.5 border border-slate-300 rounded-lg text-base sm:text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#002FA7] focus:ring-2 focus:ring-[#002FA7]/15 transition"
-            />
-          </div>
+          {/* TAB 1: FOLDER INFO */}
+          {activeTab === 'info' && (
+            <div className="space-y-5">
+              {/* Row 1: Folder Name & Exam Name */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="cef-folder-name"
+                    className="block text-xs font-bold text-slate-800"
+                  >
+                    Folder Name <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    id="cef-folder-name"
+                    type="text"
+                    list="existing-custom-folders-list"
+                    autoFocus
+                    value={folderName}
+                    onChange={e => {
+                      setFolderName(e.target.value);
+                      if (error) setError(null);
+                    }}
+                    placeholder="e.g. 11th Maths Mock Paper 1"
+                    className="w-full px-3.5 py-2.5 border border-slate-300 rounded-lg text-base sm:text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#002FA7] focus:ring-2 focus:ring-[#002FA7]/15 transition"
+                  />
+                  {customFolders.length > 0 && (
+                    <datalist id="existing-custom-folders-list">
+                      {customFolders.map(f => (
+                        <option key={f.id} value={f.name} />
+                      ))}
+                    </datalist>
+                  )}
+                </div>
 
-          {/* Total Marks */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <label
-                htmlFor="custom-exam-total-marks"
-                className="text-xs font-bold text-slate-800 flex items-center gap-1.5"
-              >
-                <Award className="w-3.5 h-3.5 text-[#002FA7]" />
-                <span>Total Marks</span>
-                <span className="text-red-500">*</span>
-              </label>
-              {estimatedQuestions > 0 && Number.isInteger(estimatedQuestions) && (
-                <span className="text-[11px] font-mono text-slate-500">
-                  ≈ {estimatedQuestions} Qs at +{parsedPositive} each
-                </span>
-              )}
-            </div>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="cef-exam-name"
+                    className="block text-xs font-bold text-slate-800"
+                  >
+                    Exam Name <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    id="cef-exam-name"
+                    type="text"
+                    value={examName}
+                    onChange={e => {
+                      setExamName(e.target.value);
+                      if (error) setError(null);
+                    }}
+                    placeholder="e.g. Class 11th Mock Test"
+                    className="w-full px-3.5 py-2.5 border border-slate-300 rounded-lg text-base sm:text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#002FA7] focus:ring-2 focus:ring-[#002FA7]/15 transition"
+                  />
+                </div>
+              </div>
 
-            <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-              <input
-                id="custom-exam-total-marks"
-                type="number"
-                min="1"
-                step="any"
-                inputMode="decimal"
-                value={totalMarks}
-                onChange={e => setTotalMarks(e.target.value)}
-                className="w-full sm:w-28 px-3 py-2 border border-slate-300 rounded-lg text-base sm:text-xs font-mono font-bold text-slate-900 focus:outline-none focus:border-[#002FA7] focus:ring-2 focus:ring-[#002FA7]/15 transition"
-              />
-              <div className="flex flex-wrap gap-1.5">
-                {TOTAL_MARKS_PRESETS.map(preset => {
-                  const active = Number(totalMarks) === preset;
-                  return (
+              {/* Row 2: Class / Section & Exam Tag / Custom Exam Name */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-start">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="cef-class-section"
+                    className="block text-xs font-bold text-slate-800"
+                  >
+                    Class / Section
+                  </label>
+                  <select
+                    id="cef-class-section"
+                    value={targetClass}
+                    onChange={e => setTargetClass(e.target.value)}
+                    className="w-full px-3.5 py-2.5 border border-slate-300 rounded-lg bg-white text-base sm:text-xs font-medium text-slate-900 focus:outline-none focus:border-[#002FA7]"
+                  >
+                    {CLASS_OPTIONS.map(opt => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-slate-800">
+                    Exam Tag / Custom Exam Name
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    {EXAM_TAG_PRESETS.map(preset => {
+                      const isActive = !isCustomTagMode && selectedTag === preset.tag;
+                      return (
+                        <button
+                          key={preset.tag}
+                          type="button"
+                          onClick={() => handleSelectPreset(preset)}
+                          className={`px-2.5 py-2 rounded-lg text-[11px] font-semibold border cursor-pointer transition text-center leading-tight touch-manipulation ${
+                            isActive
+                              ? 'bg-[#002FA7] text-white border-[#002FA7] shadow-2xs'
+                              : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300 hover:bg-slate-50'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+
                     <button
-                      key={preset}
                       type="button"
-                      onClick={() => setTotalMarks(String(preset))}
-                      className={`px-2.5 py-1.5 rounded-md text-xs font-mono font-semibold border cursor-pointer transition touch-manipulation ${
-                        active
-                          ? 'bg-[#002FA7] text-white border-[#002FA7]'
-                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                      onClick={handleToggleCustomTag}
+                      className={`px-2.5 py-2 rounded-lg text-[11px] font-semibold border border-dashed cursor-pointer transition inline-flex items-center justify-center gap-1 leading-tight touch-manipulation ${
+                        isCustomTagMode
+                          ? 'bg-blue-50 text-[#002FA7] border-[#002FA7]'
+                          : 'bg-white text-[#002FA7] border-blue-300 hover:bg-blue-50/70'
                       }`}
                     >
-                      {preset}
+                      <Plus className="w-3 h-3 shrink-0" />
+                      <span>Custom Exam</span>
                     </button>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
+                  </div>
 
-          {/* Marking Scheme */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            <div className="space-y-1.5">
-              <label
-                htmlFor="custom-exam-pos-marks"
-                className="text-xs font-bold text-slate-800 block"
-              >
-                Marks per Correct (+)
-              </label>
-              <input
-                id="custom-exam-pos-marks"
-                type="number"
-                min="0.25"
-                step="any"
-                inputMode="decimal"
-                value={positiveMarks}
-                onChange={e => setPositiveMarks(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-base sm:text-xs font-mono font-bold text-emerald-700 focus:outline-none focus:border-[#002FA7] focus:ring-2 focus:ring-[#002FA7]/15 transition"
-              />
-              <div className="flex flex-wrap gap-1">
-                {POSITIVE_MARKS_PRESETS.map(val => (
-                  <button
-                    key={val}
-                    type="button"
-                    onClick={() => setPositiveMarks(String(val))}
-                    className={`px-2 py-1 rounded text-[11px] font-mono font-semibold border cursor-pointer transition touch-manipulation ${
-                      Number(positiveMarks) === val
-                        ? 'bg-emerald-600 text-white border-emerald-600'
-                        : 'bg-emerald-50/70 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
-                    }`}
+                  {isCustomTagMode && (
+                    <div className="pt-1.5">
+                      <input
+                        type="text"
+                        autoFocus
+                        value={customTagInput}
+                        onChange={e => {
+                          setCustomTagInput(e.target.value);
+                          if (error) setError(null);
+                        }}
+                        placeholder="Type custom exam name (e.g. Boards, Chapter Test)"
+                        className="w-full px-3 py-2 border border-[#002FA7]/50 rounded-lg bg-blue-50/40 text-base sm:text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#002FA7] focus:ring-2 focus:ring-[#002FA7]/15"
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Custom Marking Scheme Box */}
+              <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-800">
+                    Custom Marking Scheme (Default per Question)
+                  </span>
+                  <span className="text-xs font-mono font-bold text-[#002FA7] tabular-nums shrink-0">
+                    +{parsedPos} / {negBadgeLabel}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="cef-pos-marks"
+                      className="block text-[11px] font-medium text-slate-600"
+                    >
+                      Correct Marks (+)
+                    </label>
+                    <input
+                      id="cef-pos-marks"
+                      type="number"
+                      min="0.25"
+                      step="any"
+                      inputMode="decimal"
+                      value={positiveMarks}
+                      onChange={e => setPositiveMarks(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-base sm:text-xs font-mono font-semibold text-slate-900 focus:outline-none focus:border-[#002FA7]"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="cef-neg-marks"
+                      className="block text-[11px] font-medium text-slate-600"
+                    >
+                      Negative Marks (−, 0 for none)
+                    </label>
+                    <input
+                      id="cef-neg-marks"
+                      type="number"
+                      min="0"
+                      step="any"
+                      inputMode="decimal"
+                      value={negativeMarksInput}
+                      onChange={e => setNegativeMarksInput(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-base sm:text-xs font-mono font-semibold text-slate-900 focus:outline-none focus:border-[#002FA7]"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Row 3: Subject, Passing marks, Duration (mins) */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="cef-subject"
+                    className="block text-xs font-bold text-slate-800"
                   >
-                    +{val}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <label
-                htmlFor="custom-exam-neg-marks"
-                className="text-xs font-bold text-slate-800 block"
-              >
-                Negative Marks (Wrong)
-              </label>
-              <input
-                id="custom-exam-neg-marks"
-                type="number"
-                step="any"
-                inputMode="decimal"
-                value={negativeMarks}
-                onChange={e => setNegativeMarks(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-base sm:text-xs font-mono font-bold text-rose-700 focus:outline-none focus:border-[#002FA7] focus:ring-2 focus:ring-[#002FA7]/15 transition"
-              />
-              <div className="flex flex-wrap gap-1">
-                {NEGATIVE_MARKS_PRESETS.map(val => (
-                  <button
-                    key={val}
-                    type="button"
-                    onClick={() => setNegativeMarks(String(val))}
-                    className={`px-2 py-1 rounded text-[11px] font-mono font-semibold border cursor-pointer transition touch-manipulation ${
-                      parsedNegative === val
-                        ? 'bg-rose-600 text-white border-rose-600'
-                        : 'bg-rose-50/70 text-rose-800 border-rose-200 hover:bg-rose-100'
-                    }`}
+                    Subject
+                  </label>
+                  <select
+                    id="cef-subject"
+                    value={subject}
+                    onChange={e => setSubject(e.target.value)}
+                    className="w-full px-3 py-2.5 border border-slate-300 rounded-lg bg-white text-base sm:text-xs font-medium text-slate-900 focus:outline-none focus:border-[#002FA7]"
                   >
-                    {val === 0 ? '0' : val}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
+                    {SUBJECT_OPTIONS.map(sub => (
+                      <option key={sub} value={sub}>
+                        {sub}
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
-          {/* Duration */}
-          <div className="space-y-1.5">
-            <label
-              htmlFor="custom-exam-duration"
-              className="text-xs font-bold text-slate-800 flex items-center gap-1.5"
-            >
-              <Clock className="w-3.5 h-3.5 text-[#002FA7]" />
-              <span>Duration (minutes)</span>
-            </label>
-            <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-              <input
-                id="custom-exam-duration"
-                type="number"
-                min="1"
-                step="1"
-                inputMode="numeric"
-                value={durationMinutes}
-                onChange={e => setDurationMinutes(e.target.value)}
-                className="w-full sm:w-28 px-3 py-2 border border-slate-300 rounded-lg text-base sm:text-xs font-mono font-bold text-slate-900 focus:outline-none focus:border-[#002FA7] focus:ring-2 focus:ring-[#002FA7]/15 transition"
-              />
-              <div className="flex flex-wrap gap-1.5">
-                {DURATION_PRESETS.map(preset => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => setDurationMinutes(String(preset))}
-                    className={`px-2.5 py-1.5 rounded-md text-xs font-mono font-semibold border cursor-pointer transition touch-manipulation ${
-                      Number(durationMinutes) === preset
-                        ? 'bg-[#002FA7] text-white border-[#002FA7]'
-                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                    }`}
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="cef-passing-marks"
+                    className="block text-xs font-bold text-slate-800"
                   >
-                    {preset}m
-                  </button>
-                ))}
+                    Passing marks
+                  </label>
+                  <input
+                    id="cef-passing-marks"
+                    type="number"
+                    min="0"
+                    step="any"
+                    inputMode="decimal"
+                    value={passingMarks}
+                    onChange={e => setPassingMarks(e.target.value)}
+                    className="w-full px-3 py-2.5 border border-slate-300 rounded-lg bg-white text-base sm:text-xs font-mono font-semibold text-slate-900 focus:outline-none focus:border-[#002FA7]"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="cef-duration"
+                    className="block text-xs font-bold text-slate-800"
+                  >
+                    Duration (mins)
+                  </label>
+                  <input
+                    id="cef-duration"
+                    type="number"
+                    min="1"
+                    step="1"
+                    inputMode="numeric"
+                    value={durationMinutes}
+                    onChange={e => setDurationMinutes(e.target.value)}
+                    className="w-full px-3 py-2.5 border border-slate-300 rounded-lg bg-white text-base sm:text-xs font-mono font-semibold text-slate-900 focus:outline-none focus:border-[#002FA7]"
+                  />
+                </div>
               </div>
-            </div>
-          </div>
 
-          {/* Class & Category */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            <div className="space-y-1.5">
-              <label
-                htmlFor="custom-exam-class"
-                className="text-xs font-bold text-slate-800 block"
-              >
-                Target Class
-              </label>
-              <select
-                id="custom-exam-class"
-                value={targetClass}
-                onChange={e => setTargetClass(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-base sm:text-xs font-medium text-slate-900 focus:outline-none focus:border-[#002FA7]"
-              >
-                {CLASS_OPTIONS.map(cls => (
-                  <option key={cls} value={cls}>
-                    {cls === 'Repeater' ? 'Repeater / Dropper' : cls === 'Foundation' ? 'Foundation' : `Class ${cls}`}
-                  </option>
-                ))}
-              </select>
-            </div>
+              {/* Row 4: Toggle Switches + Code Badge */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <div className="flex flex-wrap items-center gap-4">
+                  <label className="inline-flex items-center gap-2 cursor-pointer select-none touch-manipulation">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={isPublish}
+                      onClick={() => setIsPublish(prev => !prev)}
+                      className={`w-9 h-5 rounded-full transition relative cursor-pointer ${
+                        isPublish ? 'bg-[#002FA7]' : 'bg-slate-300'
+                      }`}
+                    >
+                      <span
+                        className={`block w-4 h-4 rounded-full bg-white shadow-2xs absolute top-0.5 transition-all ${
+                          isPublish ? 'left-[18px]' : 'left-0.5'
+                        }`}
+                      />
+                    </button>
+                    <span className="text-xs font-bold text-slate-800">Publish</span>
+                  </label>
 
-            <div className="space-y-1.5">
-              <label
-                htmlFor="custom-exam-category"
-                className="text-xs font-bold text-slate-800 block"
-              >
-                Exam Category
-              </label>
-              <select
-                id="custom-exam-category"
-                value={examCategory}
-                onChange={e => setExamCategory(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-base sm:text-xs font-medium text-slate-900 focus:outline-none focus:border-[#002FA7]"
-              >
-                {CATEGORY_OPTIONS.map(cat => (
-                  <option key={cat} value={cat}>
-                    {cat}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
+                  <label className="inline-flex items-center gap-2 cursor-pointer select-none touch-manipulation">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={webcamEnabled}
+                      onClick={() => setWebcamEnabled(prev => !prev)}
+                      className={`w-9 h-5 rounded-full transition relative cursor-pointer ${
+                        webcamEnabled ? 'bg-[#002FA7]' : 'bg-slate-300'
+                      }`}
+                    >
+                      <span
+                        className={`block w-4 h-4 rounded-full bg-white shadow-2xs absolute top-0.5 transition-all ${
+                          webcamEnabled ? 'left-[18px]' : 'left-0.5'
+                        }`}
+                      />
+                    </button>
+                    <span className="text-xs font-bold text-slate-800">Webcam</span>
+                  </label>
 
-          {/* Code, Pass % & Status */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="space-y-1.5 sm:col-span-1">
-              <label
-                htmlFor="custom-exam-code"
-                className="text-xs font-bold text-slate-800 block"
-              >
-                Exam Code
-              </label>
-              <div className="flex items-center gap-1">
-                <input
-                  id="custom-exam-code"
-                  type="text"
-                  value={examCode}
-                  onChange={e => setExamCode(e.target.value.toUpperCase())}
-                  className="w-full min-w-0 px-2.5 py-2 border border-slate-300 rounded-lg text-base sm:text-xs font-mono font-semibold text-slate-900 focus:outline-none focus:border-[#002FA7]"
-                />
-                <button
-                  type="button"
-                  onClick={() => setExamCode(generateCustomCode(examCategory))}
-                  title="Generate new exam code"
-                  className="p-2 border border-slate-300 rounded-lg bg-slate-50 hover:bg-slate-100 text-slate-600 cursor-pointer shrink-0 touch-manipulation"
+                  <label className="inline-flex items-center gap-2 cursor-pointer select-none touch-manipulation">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={randomizeQuestions}
+                      onClick={() => setRandomizeQuestions(prev => !prev)}
+                      className={`w-9 h-5 rounded-full transition relative cursor-pointer ${
+                        randomizeQuestions ? 'bg-[#002FA7]' : 'bg-slate-300'
+                      }`}
+                    >
+                      <span
+                        className={`block w-4 h-4 rounded-full bg-white shadow-2xs absolute top-0.5 transition-all ${
+                          randomizeQuestions ? 'left-[18px]' : 'left-0.5'
+                        }`}
+                      />
+                    </button>
+                    <span className="text-xs font-bold text-slate-800">Randomize</span>
+                  </label>
+                </div>
+
+                <div className="inline-flex items-center gap-1.5">
+                  <span className="text-xs font-medium text-slate-500">Code:</span>
+                  <input
+                    type="text"
+                    value={examCode}
+                    onChange={e => setExamCode(e.target.value.toUpperCase())}
+                    aria-label="Exam code"
+                    className="w-28 px-2.5 py-1 border border-slate-300 rounded-md bg-slate-50 text-xs font-mono font-bold text-[#002FA7] focus:outline-none focus:border-[#002FA7]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setExamCode(generateExamCode())}
+                    title="Regenerate code"
+                    className="p-1.5 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-slate-500 cursor-pointer touch-manipulation"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Instructions */}
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="cef-instructions"
+                  className="block text-xs font-bold text-slate-800"
                 >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                </button>
+                  Instructions
+                </label>
+                <textarea
+                  id="cef-instructions"
+                  rows={2}
+                  value={instructionsText}
+                  onChange={e => setInstructionsText(e.target.value)}
+                  placeholder="Optional exam instructions (leave blank to auto-generate from your marking scheme and duration)"
+                  className="w-full px-3.5 py-2.5 border border-slate-300 rounded-lg text-base sm:text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#002FA7] resize-none"
+                />
               </div>
             </div>
+          )}
 
-            <div className="space-y-1.5">
-              <label
-                htmlFor="custom-exam-pass"
-                className="text-xs font-bold text-slate-800 block"
-              >
-                Passing %
-              </label>
-              <input
-                id="custom-exam-pass"
-                type="number"
-                min="0"
-                max="100"
-                inputMode="numeric"
-                value={passPercentage}
-                onChange={e => setPassPercentage(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-base sm:text-xs font-mono font-semibold text-slate-900 focus:outline-none focus:border-[#002FA7]"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-bold text-slate-800 block">
-                Status
-              </label>
-              <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-100 rounded-lg border border-slate-200">
-                {(['Live', 'Draft'] as const).map(s => (
-                  <button
-                    key={s}
-                    type="button"
-                    onClick={() => setStatus(s)}
-                    className={`py-1.5 rounded-md text-xs font-semibold cursor-pointer transition touch-manipulation ${
-                      status === s
-                        ? s === 'Live'
-                          ? 'bg-[#002FA7] text-white'
-                          : 'bg-white text-slate-900 shadow-2xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {s}
-                  </button>
-                ))}
+          {/* TAB 2: QUESTIONS */}
+          {activeTab === 'questions' && (
+            <div className="space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="relative flex-1">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={questionSearch}
+                    onChange={e => setQuestionSearch(e.target.value)}
+                    placeholder="Search question bank by topic, code, or text..."
+                    className="w-full pl-9 pr-3 py-2 border border-slate-300 rounded-lg text-base sm:text-xs focus:outline-none focus:border-[#002FA7]"
+                  />
+                </div>
+                <div className="text-xs font-mono text-slate-600 shrink-0 tabular-nums">
+                  Selected: <strong className="text-[#002FA7]">{selectedQuestionIds.length}</strong> Qs
+                  <span className="mx-1.5 text-slate-300">·</span>
+                  Est. <strong className="text-emerald-700">{estimatedTotalMarks}</strong> Marks
+                </div>
               </div>
-            </div>
-          </div>
 
-          {/* Folder Selector */}
-          <div className="space-y-1.5">
-            <label
-              htmlFor="custom-exam-folder"
-              className="text-xs font-bold text-slate-800 flex items-center gap-1.5"
-            >
-              <Folder className="w-3.5 h-3.5 text-slate-500" />
-              <span>Save in Folder</span>
-            </label>
-            <select
-              id="custom-exam-folder"
-              value={selectedFolderId}
-              onChange={e => setSelectedFolderId(e.target.value)}
-              className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-base sm:text-xs font-medium text-slate-900 focus:outline-none focus:border-[#002FA7]"
-            >
-              <option value="">Auto ({autoFolder.folderName})</option>
-              {customFolders.map(folder => (
-                <option key={folder.id} value={folder.id}>
-                  {folder.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {/* Optional Custom Instructions */}
-          <div className="space-y-1.5">
-            <label
-              htmlFor="custom-exam-instructions"
-              className="text-xs font-bold text-slate-800 block"
-            >
-              Custom Instructions <span className="font-normal text-slate-400">(optional, one per line)</span>
-            </label>
-            <textarea
-              id="custom-exam-instructions"
-              rows={2}
-              value={instructionsText}
-              onChange={e => setInstructionsText(e.target.value)}
-              placeholder="Leave blank to auto-fill marking scheme & duration instructions."
-              className="w-full px-3 py-2 border border-slate-300 rounded-lg text-base sm:text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#002FA7] resize-none"
-            />
-          </div>
-
-          {/* Live Summary Strip */}
-          <div className="rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5 space-y-1">
-            <div className="text-xs font-bold text-slate-900 truncate">
-              {title.trim() || 'Your Custom Exam Title'}
+              {filteredQuestions.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-xl bg-slate-50/50">
+                  No questions match your search. You can also create the folder first and upload questions right after.
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                  {filteredQuestions.slice(0, 80).map(q => {
+                    const checked = selectedQuestionIds.includes(q.id);
+                    const meaningful = getMeaningfulQuestionText(q);
+                    return (
+                      <button
+                        key={q.id}
+                        type="button"
+                        onClick={() => handleToggleQuestion(q.id)}
+                        className={`w-full text-left p-3 rounded-lg border flex items-start gap-3 cursor-pointer transition touch-manipulation ${
+                          checked
+                            ? 'bg-blue-50/70 border-[#002FA7]/40'
+                            : 'bg-white border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        <div
+                          className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 mt-0.5 ${
+                            checked
+                              ? 'bg-[#002FA7] border-[#002FA7] text-white'
+                              : 'border-slate-300 bg-white'
+                          }`}
+                        >
+                          {checked && <Check className="w-3 h-3 stroke-[3]" />}
+                        </div>
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                            <span className="font-mono font-bold text-[#002FA7]">{q.code}</span>
+                            <span className="text-slate-300">·</span>
+                            <span className="text-slate-600 font-medium">{q.subject}</span>
+                            {q.topic && (
+                              <>
+                                <span className="text-slate-300">·</span>
+                                <span className="text-slate-500 truncate">{q.topic}</span>
+                              </>
+                            )}
+                          </div>
+                          <div className="text-xs text-slate-800 line-clamp-2">
+                            {meaningful || 'Image Question'}
+                          </div>
+                        </div>
+                        <span className="text-[11px] font-mono font-bold text-emerald-700 shrink-0">
+                          +{parsedPos}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
-            <div className="text-[11px] font-mono text-slate-600 flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
-              <span className="font-bold text-[#002FA7]">{parsedTotalMarks} Marks</span>
-              <span className="text-slate-300">·</span>
-              <span>+{parsedPositive} / {parsedNegative}</span>
-              <span className="text-slate-300">·</span>
-              <span>{parsedDuration} min</span>
-              <span className="text-slate-300">·</span>
-              <span>{status}</span>
-              <span className="text-slate-300">·</span>
-              <span className="truncate">{targetFolderLabel}</span>
+          )}
+
+          {/* TAB 3: STUDENTS */}
+          {activeTab === 'students' && (
+            <div className="space-y-4">
+              <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-bold text-slate-900">
+                    Access for {classLabel} Students
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Leave all batches unchecked to allow any student with the shared link to join.
+                  </p>
+                </div>
+                <span className="text-xs font-mono font-bold text-[#002FA7] shrink-0">
+                  {matchingStudents.length} Students
+                </span>
+              </div>
+
+              {batches.length > 0 && (
+                <div className="space-y-2">
+                  <div className="text-xs font-bold text-slate-800">Assign Specific Batches (Optional)</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {batches.map(batch => {
+                      const active = selectedBatchIds.includes(batch.id);
+                      return (
+                        <button
+                          key={batch.id}
+                          type="button"
+                          onClick={() => handleToggleBatch(batch.id)}
+                          className={`p-3 rounded-lg border text-left flex items-center justify-between gap-2 cursor-pointer transition touch-manipulation ${
+                            active
+                              ? 'bg-blue-50/70 border-[#002FA7] text-[#002FA7]'
+                              : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold truncate">{batch.name}</div>
+                            <div className="text-[11px] text-slate-500 truncate">
+                              {batch.targetExam} · {batch.studentCount} students
+                            </div>
+                          </div>
+                          <div
+                            className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                              active
+                                ? 'bg-[#002FA7] border-[#002FA7] text-white'
+                                : 'border-slate-300 bg-white'
+                            }`}
+                          >
+                            {active && <Check className="w-3 h-3 stroke-[3]" />}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {matchingStudents.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-xs font-bold text-slate-800">Matching Students Preview</div>
+                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg max-h-44 overflow-y-auto">
+                    {matchingStudents.slice(0, 20).map(student => (
+                      <div key={student.id} className="px-3 py-2 flex items-center justify-between text-xs">
+                        <span className="font-medium text-slate-800 truncate">{student.name}</span>
+                        <span className="text-[11px] font-mono text-slate-500 shrink-0">
+                          {student.rollNo || student.batchName || classLabel}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
-          </div>
+          )}
         </div>
 
         {/* Sticky Footer */}
-        <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50/80 flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2 shrink-0">
+        <div className="px-5 sm:px-6 py-3.5 border-t border-slate-200 bg-white flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2.5 shrink-0">
           <button
             type="button"
             onClick={onClose}
-            className="w-full sm:w-auto px-4 py-2.5 sm:py-2 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold rounded-lg cursor-pointer transition touch-manipulation"
+            className="w-full sm:w-auto px-4 py-2.5 sm:py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold rounded-lg cursor-pointer transition touch-manipulation"
           >
             Cancel
           </button>
 
           <button
             type="button"
-            onClick={() => handleSubmit(false)}
-            className="w-full sm:w-auto px-4 py-2.5 sm:py-2 bg-white border border-[#002FA7] text-[#002FA7] hover:bg-blue-50 text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer transition touch-manipulation"
+            onClick={() => handleSubmit(true)}
+            className="w-full sm:w-auto px-4 py-2.5 sm:py-2 bg-blue-50 hover:bg-blue-100 border border-[#002FA7]/30 text-[#002FA7] text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer transition touch-manipulation"
           >
-            <CheckCircle2 className="w-3.5 h-3.5" />
-            <span>Create Custom Exam</span>
+            <Share2 className="w-3.5 h-3.5" />
+            <span>Create &amp; Share</span>
           </button>
 
           <button
             type="button"
-            onClick={() => handleSubmit(true)}
-            className="w-full sm:w-auto px-4 py-2.5 sm:py-2 bg-[#002FA7] hover:bg-blue-800 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer transition touch-manipulation"
+            onClick={() => handleSubmit(false)}
+            className="w-full sm:w-auto px-5 py-2.5 sm:py-2 bg-[#002FA7] hover:bg-blue-800 text-white text-xs font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer transition shadow-xs touch-manipulation"
           >
-            <Share2 className="w-3.5 h-3.5" />
-            <span>Create &amp; Share Link</span>
+            <FolderPlus className="w-3.5 h-3.5" />
+            <span>
+              {selectedQuestionIds.length > 0
+                ? `Create Folder & Exam (${selectedQuestionIds.length} Qs)`
+                : 'Create Folder → Add Questions'}
+            </span>
           </button>
         </div>
       </div>

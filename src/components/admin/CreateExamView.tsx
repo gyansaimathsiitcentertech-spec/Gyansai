@@ -73,18 +73,22 @@ export const CreateExamView: React.FC = () => {
       ? 'Repeater / Dropper'
       : '11th';
 
-  const initialCategory: 'JEE Mains' | 'JEE Advanced' | 'MHT-CET' | 'NEET' =
-    prefillFolderContext?.examCategory === 'MHT-CET' ||
-    prefillFolderContext?.examCategory === 'JEE Advanced' ||
-    prefillFolderContext?.examCategory === 'NEET'
-      ? prefillFolderContext.examCategory
-      : 'JEE Mains';
+  const initialCategory: string =
+    prefillFolderContext?.examCategory?.trim() || 'JEE Mains';
 
   const [title, setTitle] = useState('');
   const [code, setCode] = useState(`GYAN-IIT-${Math.floor(1000 + Math.random() * 9000)}`);
   const [customFolderId, setCustomFolderId] = useState(prefillFolderContext?.folderId || '');
   const [targetClass, setTargetClass] = useState<'11th' | '12th' | 'Repeater / Dropper'>(initialClass);
-  const [examCategory, setExamCategory] = useState<'JEE Mains' | 'JEE Advanced' | 'MHT-CET' | 'NEET'>(initialCategory);
+  const [examCategory, setExamCategory] = useState<string>(initialCategory);
+  const [isCustomExamMode, setIsCustomExamMode] = useState<boolean>(
+    !['JEE Mains', 'JEE Advanced', 'MHT-CET', 'NEET', 'Foundation'].includes(initialCategory)
+  );
+  const [customExamName, setCustomExamName] = useState<string>(
+    !['JEE Mains', 'JEE Advanced', 'MHT-CET', 'NEET', 'Foundation'].includes(initialCategory)
+      ? initialCategory
+      : ''
+  );
   const [hasManualClassOverride, setHasManualClassOverride] = useState(Boolean(prefillFolderContext?.targetClass));
   const [hasManualTagOverride, setHasManualTagOverride] = useState(Boolean(prefillFolderContext?.examCategory));
   const [durationMinutes, setDurationMinutes] = useState(initialCategory === 'MHT-CET' ? 90 : 180);
@@ -168,13 +172,17 @@ export const CreateExamView: React.FC = () => {
     );
   };
 
-  const handleExamCategoryChange = (tag: 'JEE Mains' | 'JEE Advanced' | 'MHT-CET' | 'NEET') => {
+  const handleExamCategoryChange = (tag: string) => {
     setHasManualTagOverride(true);
+    setIsCustomExamMode(false);
     setExamCategory(tag);
     if (tag === 'MHT-CET') {
       setPositiveMarks(2);
       setNegativeMarks(0);
       setDurationMinutes(90);
+    } else if (tag === 'Foundation') {
+      setPositiveMarks(4);
+      setNegativeMarks(0);
     } else {
       setPositiveMarks(4);
       setNegativeMarks(-1);
@@ -279,9 +287,11 @@ export const CreateExamView: React.FC = () => {
       durationMinutes: Number(durationMinutes),
       totalMarks: totalCalculatedMarks,
       positiveMarks: Number(positiveMarks),
-      negativeMarks: Number(negativeMarks),
+      negativeMarks: Number(negativeMarks) === 0 ? 0 : -Math.abs(Number(negativeMarks)),
       targetClass: autoFolderMeta.classFolder,
-      examCategory: normalizeExamTag(examCategory),
+      examCategory: isCustomExamMode
+        ? (customExamName.trim() || 'Custom')
+        : normalizeExamTag(examCategory),
       sections,
       questions: selectedQuestionObjects,
       startTime: new Date().toISOString().split('T')[0],
@@ -501,58 +511,104 @@ export const CreateExamView: React.FC = () => {
             </div>
           </div>
 
-          <div className="pt-1">
-            <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">
-              Exam Tag / Entrance Category (Auto-sets Marking Scheme)
+          <div className="pt-1 space-y-2">
+            <label className="block text-[11px] font-bold text-slate-600 uppercase">
+              Exam Tag / Custom Exam Name
             </label>
-            <div className="flex flex-wrap gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
               {([
-                { tag: 'JEE Mains' as const, label: 'JEE Mains (+4 / -1)' },
-                { tag: 'JEE Advanced' as const, label: 'JEE Advanced (+4 / -1)' },
-                { tag: 'MHT-CET' as const, label: 'MHT-CET (+2 / 0)' },
-                { tag: 'NEET' as const, label: 'NEET (+4 / -1)' }
+                { tag: 'JEE Mains', label: 'JEE Mains (+4/−1)' },
+                { tag: 'JEE Advanced', label: 'JEE Advanced (+4/−1)' },
+                { tag: 'MHT-CET', label: 'MHT-CET (+2/−0)' },
+                { tag: 'NEET', label: 'NEET (+4/−1)' },
+                { tag: 'Foundation', label: 'Foundation (+4/−0)' }
               ]).map(opt => (
                 <button
                   key={opt.tag}
                   type="button"
                   onClick={() => handleExamCategoryChange(opt.tag)}
-                  className={`px-3 py-1.5 rounded text-xs font-bold cursor-pointer transition ${
-                    examCategory === opt.tag
-                      ? 'bg-[#002FA7] text-white shadow-2xs'
-                      : 'bg-slate-50 border border-slate-300 text-slate-700 hover:bg-slate-100'
+                  className={`px-3 py-2 rounded-lg text-xs font-semibold cursor-pointer transition border ${
+                    !isCustomExamMode && examCategory === opt.tag
+                      ? 'bg-[#002FA7] text-white border-[#002FA7] shadow-2xs'
+                      : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
                   }`}
                 >
                   {opt.label}
                 </button>
               ))}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setHasManualTagOverride(true);
+                  setIsCustomExamMode(true);
+                }}
+                className={`px-3 py-2 rounded-lg text-xs font-semibold cursor-pointer transition border border-dashed inline-flex items-center justify-center gap-1 ${
+                  isCustomExamMode
+                    ? 'bg-blue-50 text-[#002FA7] border-[#002FA7]'
+                    : 'bg-white text-[#002FA7] border-blue-300 hover:bg-blue-50/70'
+                }`}
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Custom Exam</span>
+              </button>
             </div>
+
+            {isCustomExamMode && (
+              <input
+                type="text"
+                placeholder="Type custom exam name / tag (e.g. Boards, Chapter Test, Grand Test)"
+                value={customExamName}
+                onChange={e => {
+                  setCustomExamName(e.target.value);
+                  setExamCategory(e.target.value.trim() || 'Custom');
+                }}
+                className="w-full px-3 py-2 border border-[#002FA7]/50 rounded-lg bg-blue-50/40 text-slate-900 font-medium focus:outline-none focus:border-[#002FA7]"
+              />
+            )}
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
-            <div>
-              <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">
-                Correct Response (Marks +)
-              </label>
-              <input
-                type="number"
-                min="1"
-                value={positiveMarks}
-                onChange={e => setPositiveMarks(Number(e.target.value))}
-                className="w-full px-3 py-2 border border-slate-300 rounded font-bold text-emerald-700"
-              />
+          <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-800">
+                Custom Marking Scheme (Default per Question)
+              </span>
+              <span className="text-xs font-mono font-bold text-[#002FA7] tabular-nums">
+                +{positiveMarks} / {Number(negativeMarks) === 0 ? '0' : -Math.abs(Number(negativeMarks))}
+              </span>
             </div>
 
-            <div>
-              <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">
-                Negative Marking (0 for no negative, or -1)
-              </label>
-              <input
-                type="number"
-                max="0"
-                value={negativeMarks}
-                onChange={e => setNegativeMarks(Number(e.target.value))}
-                className="w-full px-3 py-2 border border-slate-300 rounded font-bold text-red-600"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Correct Marks (+)
+                </label>
+                <input
+                  type="number"
+                  min="0.25"
+                  step="any"
+                  value={positiveMarks}
+                  onChange={e => setPositiveMarks(Number(e.target.value))}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white font-mono font-bold text-slate-900 focus:outline-none focus:border-[#002FA7]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                  Negative Marks (−, 0 for none)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={Math.abs(Number(negativeMarks) || 0)}
+                  onChange={e => {
+                    const mag = Math.abs(Number(e.target.value) || 0);
+                    setNegativeMarks(mag === 0 ? 0 : -mag);
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white font-mono font-bold text-slate-900 focus:outline-none focus:border-[#002FA7]"
+                />
+              </div>
             </div>
           </div>
 
