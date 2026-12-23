@@ -52,7 +52,7 @@ const PUBLIC_CONFIG_KEYS = new Set([
   'notifications',
   'teachers_public'
 ]);
-const ACTIVE_LOCK_REVISION = 6;
+const ACTIVE_LOCK_REVISION = 7;
 // One-way salted SHA-256 hash of the active Renewal Unlock Key (never stored in plain text)
 const ACTIVE_RENEWAL_KEY_SHA256_HASH =
   'sha256$25232d4c4d3a90071e5896c7$b294a30c9d1eab149fb56527d5b97160770503c2fc8213bdf3b0c507cc69e514';
@@ -1179,7 +1179,7 @@ export default async function handler(req: any, res: any) {
               success: true,
               hasSavedState: false,
               hasUnlockKey,
-              data: { locked: true, lockRevision: ACTIVE_LOCK_REVISION }
+              data: { locked: false, lockRevision: ACTIVE_LOCK_REVISION }
             });
           }
 
@@ -1203,7 +1203,7 @@ export default async function handler(req: any, res: any) {
             success: true,
             hasSavedState: false,
             hasUnlockKey: true,
-            data: { locked: true, lockRevision: ACTIVE_LOCK_REVISION }
+            data: { locked: false, lockRevision: ACTIVE_LOCK_REVISION }
           });
         }
       }

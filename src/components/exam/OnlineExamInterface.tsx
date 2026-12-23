@@ -990,18 +990,15 @@ export const OnlineExamInterface: React.FC = () => {
       URL.revokeObjectURL(url);
     };
 
-    const handleShareWhatsApp = () => {
-      const text = encodeURIComponent(
-        `🎓 *Gyansai Maths IIT Center — CBT Exam Result*\n\n` +
-        `👤 *Candidate:* ${submittedAttempt.studentName} (${submittedAttempt.studentRollNo || 'Aspirant'})\n` +
-        `📝 *Exam:* ${submittedAttempt.examTitle}\n` +
-        `🏆 *Score:* ${scoreVal} / ${maxVal} (${accuracyVal}% Accuracy)\n` +
-        `📊 *Projected Percentile:* ${projectedPercentile}% | *Projected AIR:* ${projectedAir}\n` +
-        `✅ *Correct:* +${submittedAttempt.correctCount} | ❌ *Incorrect:* -${submittedAttempt.incorrectCount} | ⚪ *Skipped:* ${submittedAttempt.unattemptedCount}\n\n` +
-        `🔗 Verified Official CBT Portal — Gyansai Maths IIT Center`
-      );
-      window.open(`https://wa.me/?text=${text}`, '_blank');
-    };
+    const resultWhatsAppMessage =
+      `Gyansai Maths IIT Center — CBT Exam Result\n\n` +
+      `*Candidate:* ${submittedAttempt.studentName} (${submittedAttempt.studentRollNo || 'Aspirant'})\n` +
+      `*Exam:* ${submittedAttempt.examTitle}\n` +
+      `*Score:* ${scoreVal} / ${maxVal} (${accuracyVal}% Accuracy)\n` +
+      `*Projected Percentile:* ${projectedPercentile}% | *Projected AIR:* ${projectedAir}\n` +
+      `*Correct:* +${submittedAttempt.correctCount} | *Incorrect:* -${submittedAttempt.incorrectCount} | *Skipped:* ${submittedAttempt.unattemptedCount}\n\n` +
+      `Verified Official CBT Portal — Gyansai Maths IIT Center`;
+    const resultWhatsAppHref = `https://api.whatsapp.com/send?text=${encodeURIComponent(resultWhatsAppMessage)}`;
 
     return (
       <div className="min-h-screen bg-slate-100 flex flex-col items-center justify-start py-6 px-3 sm:px-4 print:p-0 print:bg-white select-text font-sans">
@@ -1065,15 +1062,16 @@ export const OnlineExamInterface: React.FC = () => {
                 <span>Offline Paper & Solutions</span>
               </button>
 
-              <button
-                type="button"
-                onClick={handleShareWhatsApp}
-                className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-xs font-semibold cursor-pointer shadow-2xs flex items-center space-x-1.5 transition"
+              <a
+                href={resultWhatsAppHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-xs font-semibold cursor-pointer shadow-2xs flex items-center space-x-1.5 transition no-underline"
                 title="Share your score on WhatsApp"
               >
                 <Share2 className="w-3.5 h-3.5" />
                 <span>WhatsApp</span>
-              </button>
+              </a>
 
               <button
                 type="button"

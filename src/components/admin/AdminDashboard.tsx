@@ -316,8 +316,7 @@ export const AdminDashboard: React.FC = () => {
 
   const handleCopyDashboardExamLink = async (ex: Exam) => {
     const resolvedQs = resolveExamQuestions(ex, questions);
-    const origin = typeof window !== 'undefined' ? window.location.origin : '';
-    const cbtUrl = generateExamShareUrl(ex, resolvedQs, origin, 'cbt');
+    const cbtUrl = generateExamShareUrl(ex, resolvedQs, undefined, 'cbt');
     const payloadExam = { ...ex, questions: resolvedQs };
 
     try {

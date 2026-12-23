@@ -1841,8 +1841,7 @@ export const ExamManagementView: React.FC = () => {
                         type="button"
                         onClick={async () => {
                           const resolvedQs = resolveExamQuestions(card, questions);
-                          const origin = typeof window !== 'undefined' ? window.location.origin : 'https://ais-pre-f7jpkmgt4fqk7n2ogmc4x2-740969633609.asia-southeast1.run.app';
-                          const cbtUrl = generateExamShareUrl(card, resolvedQs, origin, 'cbt');
+                          const cbtUrl = generateExamShareUrl(card, resolvedQs, undefined, 'cbt');
                           const payloadExam = { ...card, questions: resolvedQs };
                           if (isLocalBackendApiAvailable()) {
                             fetch('/api/sync-exam', {

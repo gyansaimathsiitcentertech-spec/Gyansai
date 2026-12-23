@@ -162,6 +162,35 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   return false;
 }
 
+export const PUBLIC_LIVE_PORTAL_URL =
+  'https://ais-pre-f7jpkmgt4fqk7n2ogmc4x2-740969633609.asia-southeast1.run.app';
+
+/**
+ * Returns a student-accessible public origin for shared WhatsApp/SMS links.
+ * On private AI Studio dev hosts (ais-dev-*), defaults to the public live URL
+ * so students never hit a login gate when tapping a WhatsApp link.
+ */
+export function getPreferredShareOrigin(fallbackOrigin?: string): string {
+  const raw =
+    fallbackOrigin ||
+    (typeof window !== 'undefined' ? window.location.origin : PUBLIC_LIVE_PORTAL_URL);
+  const cleaned = raw.replace(/\/+$/, '');
+  const lower = cleaned.toLowerCase();
+  if (lower.includes('ais-dev-')) {
+    return PUBLIC_LIVE_PORTAL_URL;
+  }
+  return cleaned;
+}
+
+/**
+ * Builds a universal WhatsApp share URL using api.whatsapp.com/send,
+ * which preserves full UTF-8 messages and URLs reliably across Android,
+ * iOS, WhatsApp Web, and Desktop without wa.me redirect drops.
+ */
+export function buildWhatsAppShareUrl(message: string): string {
+  return `https://api.whatsapp.com/send?text=${encodeURIComponent(message)}`;
+}
+
 /**
  * Generates a clean, short shareable URL for an Exam (/?cbt=CODE or /?exam=CODE).
  * Full question payloads and original images are hydrated remotely via Firestore
@@ -175,9 +204,14 @@ export function generateExamShareUrl(
 ): string {
   const origin = (
     preferredBaseUrl ||
-    (typeof window !== 'undefined' ? window.location.origin : 'https://gyansai-exam-portal.vercel.app')
+    getPreferredShareOrigin()
   ).replace(/\/+$/, '');
-  const examSlug = encodeURIComponent((exam.code || exam.id || '').trim());
+  const examSlug = encodeURIComponent((exam.code || exam.id || '').trim())
+    .replace(/\(/g, '%28')
+    .replace(/\)/g, '%29')
+    .replace(/!/g, '%21')
+    .replace(/'/g, '%27')
+    .replace(/\*/g, '%2A');
   const rootParamKey = mode === 'cbt' ? 'cbt' : 'exam';
   return `${origin}/?${rootParamKey}=${examSlug}`;
 }

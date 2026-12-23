@@ -2,7 +2,14 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { usePortal } from '../../context/PortalContext';
 import { Share2, X, Copy, Check, MessageSquare, Mail, QrCode, ExternalLink, Download, Play, FileText, AlertCircle, RefreshCw } from 'lucide-react';
 import QRCode from 'qrcode';
-import { resolveExamQuestions, generateExamShareUrl, getShareUrlImageStatus, copyTextToClipboard } from '../../utils/examShare';
+import {
+  resolveExamQuestions,
+  generateExamShareUrl,
+  getShareUrlImageStatus,
+  copyTextToClipboard,
+  buildWhatsAppShareUrl,
+  PUBLIC_LIVE_PORTAL_URL
+} from '../../utils/examShare';
 import { isLocalBackendApiAvailable } from '../../utils/imageCompress';
 import type { ExamSyncResult } from '../../utils/firestoreSync';
 
@@ -42,12 +49,15 @@ export const ShareExamModal: React.FC = () => {
     return resolveExamQuestions(currentExam, questions);
   }, [currentExam, questions]);
 
-  const liveStudioUrl = 'https://ais-pre-f7jpkmgt4fqk7n2ogmc4x2-740969633609.asia-southeast1.run.app';
+  const liveStudioUrl = PUBLIC_LIVE_PORTAL_URL;
   const currentOrigin = typeof window !== 'undefined' ? window.location.origin : liveStudioUrl;
   const isVercelHost = currentOrigin.toLowerCase().includes('vercel.app');
+  const isPrivateDevHost = currentOrigin.toLowerCase().includes('ais-dev-');
 
-  // Default to the active hosting domain (including Vercel) while keeping a switcher available
-  const [selectedDomain, setSelectedDomain] = useState<'current' | 'aistudio'>('current');
+  // Default to the public live URL on private AI Studio dev hosts so students can open WhatsApp links without login
+  const [selectedDomain, setSelectedDomain] = useState<'current' | 'aistudio'>(
+    isPrivateDevHost ? 'aistudio' : 'current'
+  );
 
   const activeOrigin = selectedDomain === 'aistudio' ? liveStudioUrl : currentOrigin;
   const slug = encodeURIComponent(currentExam?.code || currentExam?.id || '');
@@ -185,7 +195,7 @@ export const ShareExamModal: React.FC = () => {
     }
   }, [qrTargetUrl]);
 
-  if (!activeExamIdForShare || !currentExam || !isAdminAuthenticated || currentUser?.role !== 'admin') return null;
+  if (!activeExamIdForShare || !currentExam || !isAdminAuthenticated) return null;
 
   const handleCopyLink = async (url: string, typeKey: string) => {
     await copyTextToClipboard(url);
@@ -194,50 +204,65 @@ export const ShareExamModal: React.FC = () => {
     setTimeout(() => setCopied(null), 2500);
   };
 
-  const handleWhatsApp = () => {
-    let text = '';
-    if (shareType === 'cbt') {
-      text = encodeURIComponent(
-        `🎓 *GYANSAI MATHS IIT CENTER — Online CBT Exam*\n\n` +
-        `📝 *Exam:* ${currentExam.title}\n` +
-        `📌 *Code:* ${currentExam.code}\n` +
-        `⏱️ *Duration:* ${currentExam.durationMinutes} Minutes\n` +
-        `🏆 *Marking:* +${currentExam.positiveMarks || 4} / ${currentExam.negativeMarks ?? -1}\n` +
-        `👥 *Class:* Class ${currentExam.targetClass || '11th'}\n\n` +
-        `⚡ *Direct Link to Start Online CBT Test:*\n${cbtShareUrl}\n\n` +
-        `_Tap the link to open the CBT examination directly on mobile or laptop._`
-      );
-    } else {
-      text = encodeURIComponent(
-        `🎓 *GYANSAI MATHS IIT CENTER — Exam Invitation*\n\n` +
-        `📝 *Exam:* ${currentExam.title}\n` +
-        `📌 *Code:* ${currentExam.code}\n` +
-        `⏱️ *Duration:* ${currentExam.durationMinutes} Minutes\n` +
-        `👥 *Class:* Class ${currentExam.targetClass || '11th'}\n\n` +
-        `👉 *View Guidelines & Attempt:* ${overviewShareUrl}\n\n` +
-        `_Read instructions and enter student roll number before starting._`
-      );
+  const whatsappMessage =
+    shareType === 'cbt'
+      ? `GYANSAI MATHS IIT CENTER — Online CBT Exam\n\n` +
+        `*Exam:* ${currentExam.title}\n` +
+        `*Code:* ${currentExam.code}\n` +
+        `*Duration:* ${currentExam.durationMinutes} Minutes\n` +
+        `*Marking:* +${currentExam.positiveMarks || 4} / ${currentExam.negativeMarks ?? -1}\n` +
+        `*Class:* Class ${currentExam.targetClass || '11th'}\n\n` +
+        `*Direct Link to Start Online CBT Test:*\n\n` +
+        `${cbtShareUrl}\n\n` +
+        `_Tap the link above to open the CBT examination directly on mobile or laptop._`
+      : `GYANSAI MATHS IIT CENTER — Exam Invitation\n\n` +
+        `*Exam:* ${currentExam.title}\n` +
+        `*Code:* ${currentExam.code}\n` +
+        `*Duration:* ${currentExam.durationMinutes} Minutes\n` +
+        `*Class:* Class ${currentExam.targetClass || '11th'}\n\n` +
+        `*View Guidelines & Attempt:*\n\n` +
+        `${overviewShareUrl}\n\n` +
+        `_Read instructions and enter student roll number before starting._`;
+
+  const whatsappShareUrl = buildWhatsAppShareUrl(whatsappMessage);
+
+  const emailSubject = encodeURIComponent(`CBT Examination: ${currentExam.title} - Gyansai Maths IIT Center`);
+  const emailBody = encodeURIComponent(
+    `Hello Aspirant,\n\nYou are invited to attempt the following online examination:\n\n` +
+    `Exam: ${currentExam.title} (${currentExam.code})\n` +
+    `Class: Class ${currentExam.targetClass || '11th'}\n` +
+    `Duration: ${currentExam.durationMinutes} mins\n` +
+    `Total Marks: ${currentExam.totalMarks || 100}\n\n` +
+    `Start CBT Test directly:\n${cbtShareUrl}\n\n` +
+    `Exam Guidelines & Syllabus:\n${overviewShareUrl}\n\n` +
+    `Best regards,\nGyansai Maths IIT Center`
+  );
+  const mailtoHref = `mailto:?subject=${emailSubject}&body=${emailBody}`;
+
+  const canUseNativeShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+
+  const handleCopyWhatsAppMessage = async () => {
+    await copyTextToClipboard(whatsappMessage);
+    setCopied('wa_msg');
+    showToast('WhatsApp message & exam link copied! Paste directly into any WhatsApp chat or group.');
+    setTimeout(() => setCopied(null), 2500);
+  };
+
+  const handleNativeShare = async () => {
+    if (!canUseNativeShare) {
+      await handleCopyWhatsAppMessage();
+      return;
     }
-    window.open(`https://wa.me/?text=${text}`, '_blank');
-  };
-
-  const handleEmail = () => {
-    const subject = encodeURIComponent(`CBT Examination: ${currentExam.title} - Gyansai Maths IIT Center`);
-    const body = encodeURIComponent(
-      `Hello Aspirant,\n\nYou are invited to attempt the following online examination:\n\n` +
-      `Exam: ${currentExam.title} (${currentExam.code})\n` +
-      `Class: Class ${currentExam.targetClass || '11th'}\n` +
-      `Duration: ${currentExam.durationMinutes} mins\n` +
-      `Total Marks: ${currentExam.totalMarks || 100}\n\n` +
-      `⚡ Start CBT Test directly:\n${cbtShareUrl}\n\n` +
-      `📋 Exam Guidelines & Syllabus:\n${overviewShareUrl}\n\n` +
-      `Best regards,\nGyansai Maths IIT Center`
-    );
-    window.open(`mailto:?subject=${subject}&body=${body}`);
-  };
-
-  const handleTestLinkInNewTab = () => {
-    window.open(activeUrl, '_blank');
+    try {
+      await navigator.share({
+        title: `${currentExam.title} — Gyansai Maths IIT Center`,
+        text: whatsappMessage
+      });
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        await handleCopyWhatsAppMessage();
+      }
+    }
   };
 
   const handleDownloadQr = () => {
@@ -254,10 +279,10 @@ export const ShareExamModal: React.FC = () => {
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-2xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
-      <div className="bg-white rounded-lg border border-gray-200 shadow-2xl max-w-xl w-full my-auto overflow-hidden animate-in fade-in zoom-in-95 duration-100">
+    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-2xs flex items-center justify-center p-2.5 sm:p-4 overflow-y-auto">
+      <div className="bg-white rounded-lg border border-gray-200 shadow-2xl max-w-xl w-full max-h-[92dvh] flex flex-col my-auto overflow-hidden animate-in fade-in zoom-in-95 duration-100">
         {/* Header */}
-        <div className="px-5 py-3.5 border-b border-gray-200 flex items-center justify-between bg-slate-50">
+        <div className="px-4 sm:px-5 py-3.5 border-b border-gray-200 flex items-center justify-between bg-slate-50 shrink-0">
           <div className="flex items-center space-x-2 text-gray-900 font-bold text-sm">
             <Share2 className="w-4 h-4 text-[#002FA7]" />
             <span>Share Online Examination to Students</span>
@@ -265,14 +290,14 @@ export const ShareExamModal: React.FC = () => {
           <button
             type="button"
             onClick={() => setActiveExamIdForShare(null)}
-            className="text-gray-400 hover:text-gray-700 cursor-pointer p-1"
+            className="text-gray-400 hover:text-gray-700 cursor-pointer p-1 touch-manipulation"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Body */}
-        <div className="p-5 sm:p-6 space-y-4 font-sans text-xs">
+        <div className="p-4 sm:p-6 space-y-4 font-sans text-xs overflow-y-auto">
           {/* Exam Details Header Card */}
           <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-1.5">
             <div className="flex items-start justify-between gap-2">
@@ -431,9 +456,14 @@ export const ShareExamModal: React.FC = () => {
                   </button>
                 </div>
               </div>
+              {isPrivateDevHost && selectedDomain === 'current' && (
+                <p className="text-[10px] text-amber-700 px-1 font-medium">
+                  Dev Preview links require AI Studio sign-in. Switch to <strong>Public Live URL</strong> before sending to students on WhatsApp.
+                </p>
+              )}
               {selectedDomain === 'aistudio' && currentOrigin !== liveStudioUrl && (
                 <p className="text-[10px] text-slate-500 px-1">
-                  Note: Public Live URL runs your last <strong>Published</strong> build. Click Publish in AI Studio after portal updates.
+                  Using <strong>Public Live URL</strong> so students on WhatsApp open the exam without signing in.
                 </p>
               )}
             </div>
@@ -497,14 +527,15 @@ export const ShareExamModal: React.FC = () => {
                   {activeUrl.length} chars · Short
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={handleTestLinkInNewTab}
+              <a
+                href={activeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
                 className="text-[#002FA7] hover:underline font-bold flex items-center space-x-1 cursor-pointer shrink-0"
               >
                 <span>{shareType === 'cbt' ? 'Test CBT Now' : 'Test Overview'}</span>
                 <ExternalLink className="w-2.5 h-2.5" />
-              </button>
+              </a>
             </div>
             <div className="p-2 bg-white border border-gray-300 rounded font-mono text-[11px] text-gray-900 break-all select-all shadow-2xs font-semibold">
               {activeUrl}
@@ -512,33 +543,59 @@ export const ShareExamModal: React.FC = () => {
           </div>
 
           {/* Quick Action Buttons Grid (Copy, WhatsApp, Email) */}
-          <div className="grid grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
             <button
               type="button"
               onClick={() => handleCopyLink(activeUrl, shareType)}
-              className="py-2.5 px-3 bg-[#002FA7] hover:bg-blue-800 text-white font-bold rounded flex items-center justify-center space-x-1.5 cursor-pointer shadow-2xs transition active:scale-98"
+              className="py-2.5 px-3 bg-[#002FA7] hover:bg-blue-800 text-white font-bold rounded flex items-center justify-center space-x-1.5 cursor-pointer shadow-2xs transition active:scale-98 touch-manipulation"
             >
               {copied === shareType ? <Check className="w-4 h-4 text-emerald-300" /> : <Copy className="w-4 h-4 text-white" />}
               <span>{copied === shareType ? 'Copied Link!' : (shareType === 'cbt' ? 'Copy CBT Link' : 'Copy Link')}</span>
             </button>
 
-            <button
-              type="button"
-              onClick={handleWhatsApp}
-              className="py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded flex items-center justify-center space-x-1.5 cursor-pointer shadow-2xs transition active:scale-98"
+            <a
+              href={whatsappShareUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => {
+                copyTextToClipboard(whatsappMessage).catch(() => {});
+                showToast('Opening WhatsApp... Message also copied as backup!');
+              }}
+              className="py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded flex items-center justify-center space-x-1.5 cursor-pointer shadow-2xs transition active:scale-98 touch-manipulation no-underline"
             >
               <MessageSquare className="w-4 h-4" />
               <span>WhatsApp</span>
-            </button>
+            </a>
 
-            <button
-              type="button"
-              onClick={handleEmail}
-              className="py-2.5 px-3 bg-white border border-gray-300 hover:bg-gray-50 text-gray-800 font-semibold rounded flex items-center justify-center space-x-1.5 cursor-pointer shadow-2xs transition"
+            <a
+              href={mailtoHref}
+              className="py-2.5 px-3 bg-white border border-gray-300 hover:bg-gray-50 text-gray-800 font-semibold rounded flex items-center justify-center space-x-1.5 cursor-pointer shadow-2xs transition touch-manipulation no-underline"
             >
               <Mail className="w-4 h-4 text-gray-600" />
               <span>Email</span>
+            </a>
+          </div>
+
+          {/* Copy full WhatsApp message + native mobile share sheet backup */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleCopyWhatsAppMessage}
+              className="flex-1 py-2 px-3 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 font-semibold rounded flex items-center justify-center space-x-1.5 cursor-pointer transition touch-manipulation"
+            >
+              {copied === 'wa_msg' ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5 text-emerald-700" />}
+              <span>{copied === 'wa_msg' ? 'Message Copied!' : 'Copy Full WhatsApp Message'}</span>
             </button>
+            {canUseNativeShare && (
+              <button
+                type="button"
+                onClick={handleNativeShare}
+                className="py-2 px-3 bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-800 font-semibold rounded flex items-center justify-center space-x-1.5 cursor-pointer transition touch-manipulation"
+              >
+                <Share2 className="w-3.5 h-3.5 text-[#002FA7]" />
+                <span>Share App</span>
+              </button>
+            )}
           </div>
 
           {/* Quick Copy Shortcut for Both Links */}

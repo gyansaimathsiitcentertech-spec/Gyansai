@@ -1660,7 +1660,7 @@ function parsePortalLockDocData(data: Record<string, any> | undefined): Firestor
   const first = Array.isArray(data?.items) ? data.items[0] : null;
   if (!first || typeof first !== 'object') return null;
   const rev = Number(first.lockRevision);
-  if (!Number.isFinite(rev) || rev < 6) return null;
+  if (!Number.isFinite(rev) || rev < 7) return null;
   return {
     locked: Boolean(first.locked),
     lockRevision: rev,
@@ -1686,7 +1686,7 @@ export async function syncPortalLockToFirestore(
   try {
     const publicItem = {
       locked: Boolean(state.locked),
-      lockRevision: Math.max(6, Math.round(Number(state.lockRevision) || 6)),
+      lockRevision: Math.max(7, Math.round(Number(state.lockRevision) || 7)),
       title: clampString(state.title, 160),
       message: clampString(state.message, 600),
       supportContact: clampString(state.supportContact, 200),
