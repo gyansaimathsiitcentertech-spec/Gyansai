@@ -29,8 +29,10 @@ import {
   FolderCheck,
   ChevronRight,
   ArrowLeft,
-  LayoutGrid
+  LayoutGrid,
+  SlidersHorizontal
 } from 'lucide-react';
+import { CustomExamModal } from './CustomExamModal';
 import { Exam, ExamFolder, ExamSection, Question } from '../../types';
 import { MathText } from '../../utils/mathRenderer';
 import {
@@ -95,6 +97,7 @@ export const ExamManagementView: React.FC = () => {
   const [selectedStreamFolder, setSelectedStreamFolder] = useState<StreamFolderKey | null>(null);
   const [jeeSubFilter, setJeeSubFilter] = useState<'All' | 'JEE Mains' | 'JEE Advanced'>('All');
   const [selectedCustomFolderId, setSelectedCustomFolderId] = useState<string | null>(null);
+  const [showCustomExamModal, setShowCustomExamModal] = useState(false);
 
   // Auto-open the exact folder when returning immediately after creating a new exam
   useEffect(() => {
@@ -1015,6 +1018,16 @@ export const ExamManagementView: React.FC = () => {
 
           <button
             type="button"
+            onClick={() => setShowCustomExamModal(true)}
+            className="px-3.5 py-2 bg-blue-50 hover:bg-blue-100 border border-[#002FA7]/30 text-[#002FA7] font-semibold text-xs rounded-md flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap shrink-0 touch-manipulation"
+            title="Quickly create a custom exam with your own title and total marks"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>Custom Exam</span>
+          </button>
+
+          <button
+            type="button"
             onClick={openCreateExamForActiveContext}
             className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 text-white font-semibold text-xs rounded-md flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap shrink-0"
           >
@@ -1461,6 +1474,15 @@ export const ExamManagementView: React.FC = () => {
 
               <button
                 type="button"
+                onClick={() => setShowCustomExamModal(true)}
+                className="px-3 py-1.5 bg-blue-50 hover:bg-blue-100 border border-[#002FA7]/30 text-[#002FA7] font-semibold text-xs rounded-md flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap shrink-0 touch-manipulation"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>Custom Exam</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={openCreateExamForActiveContext}
                 className="px-3 py-1.5 bg-[#002FA7] hover:bg-blue-800 text-white font-semibold text-xs rounded-md flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap shrink-0"
               >
@@ -1580,7 +1602,15 @@ export const ExamManagementView: React.FC = () => {
           <p className="text-xs text-slate-500 max-w-md mx-auto">
             Any {selectedClassFolder ? `Class ${selectedClassFolder} ` : ''}{selectedStreamFolder || ''} exam you create will automatically appear right here.
           </p>
-          <div className="flex items-center justify-center gap-2 pt-1">
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setShowCustomExamModal(true)}
+              className="px-4 py-2 bg-blue-50 hover:bg-blue-100 border border-[#002FA7]/30 text-[#002FA7] font-semibold text-xs rounded-md inline-flex items-center gap-1.5 cursor-pointer transition touch-manipulation"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>Custom Exam</span>
+            </button>
             <button
               type="button"
               onClick={openCreateExamForActiveContext}
@@ -1668,10 +1698,10 @@ export const ExamManagementView: React.FC = () => {
                   <div className="grid grid-cols-3 gap-2 pt-1 border-t border-gray-100 text-[11px]">
                     <div>
                       <div className="text-[10px] font-mono font-bold tracking-wider text-gray-400 uppercase">
-                        TYPE
+                        TOTAL MARKS
                       </div>
-                      <div className="font-mono text-gray-800 mt-0.5">
-                        mock
+                      <div className="font-mono font-bold text-[#002FA7] mt-0.5 tabular-nums">
+                        {card.totalMarks || (questionsCount * (card.positiveMarks ?? 4))} marks
                       </div>
                     </div>
                     <div>
@@ -3118,6 +3148,24 @@ export const ExamManagementView: React.FC = () => {
           </div>
         </div>
       )}
+
+      <CustomExamModal
+        isOpen={showCustomExamModal}
+        onClose={() => setShowCustomExamModal(false)}
+        initialTargetClass={
+          selectedClassFolder ||
+          (activeCustomFolder?.targetClass ? normalizeClassFolder(activeCustomFolder.targetClass) : undefined)
+        }
+        initialExamCategory={
+          selectedStreamFolder
+            ? STREAM_FOLDERS.find(s => s.key === selectedStreamFolder)?.defaultTag
+            : activeCustomFolder?.category
+            ? normalizeExamTag(activeCustomFolder.category)
+            : undefined
+        }
+        initialFolderId={activeCustomFolder?.id}
+        initialFolderName={activeCustomFolder?.name}
+      />
     </div>
   );
 };

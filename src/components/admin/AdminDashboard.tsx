@@ -18,10 +18,12 @@ import {
   Check,
   Share2,
   Database,
-  ArrowRight
+  ArrowRight,
+  SlidersHorizontal
 } from 'lucide-react';
 import { Exam, ExamAttempt } from '../../types';
 import { copyTextToClipboard, generateExamShareUrl, resolveExamQuestions } from '../../utils/examShare';
+import { CustomExamModal } from './CustomExamModal';
 
 export const AdminDashboard: React.FC = () => {
   const {
@@ -49,6 +51,7 @@ export const AdminDashboard: React.FC = () => {
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [linkingCloud, setLinkingCloud] = useState<boolean>(false);
   const [copiedExamId, setCopiedExamId] = useState<string | null>(null);
+  const [showCustomExamModal, setShowCustomExamModal] = useState<boolean>(false);
 
   const [revenueTimeframe, setRevenueTimeframe] = useState<7 | 14 | 30>(14);
   const [hoveredPoint, setHoveredPoint] = useState<{ date: string; amount: number; count: number } | null>(null);
@@ -378,7 +381,17 @@ export const AdminDashboard: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowCustomExamModal(true)}
+            className="px-3.5 py-2 bg-blue-50 hover:bg-blue-100 border border-[#002FA7]/30 text-[#002FA7] rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap shrink-0 touch-manipulation"
+            title="Create a custom exam with custom title and marks"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>Custom Exam</span>
+          </button>
+
           <button
             type="button"
             onClick={handleTogglePause}
@@ -529,14 +542,25 @@ export const AdminDashboard: React.FC = () => {
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setActiveAdminTab('Exam Management')}
-            className="text-xs font-semibold text-[#002FA7] hover:underline inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-auto"
-          >
-            <span>Manage All Exams</span>
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
+          <div className="flex flex-wrap items-center gap-3 self-start sm:self-auto">
+            <button
+              type="button"
+              onClick={() => setShowCustomExamModal(true)}
+              className="px-3 py-1.5 bg-blue-50 hover:bg-blue-100 border border-[#002FA7]/30 text-[#002FA7] text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition touch-manipulation"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>Custom Exam</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveAdminTab('Exam Management')}
+              className="text-xs font-semibold text-[#002FA7] hover:underline inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span>Manage All Exams</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
 
         {publishedExamsList.length === 0 ? (
@@ -544,13 +568,23 @@ export const AdminDashboard: React.FC = () => {
             <p className="text-xs text-slate-500">
               No live examinations published right now. Create or publish an examination from the Exams module.
             </p>
-            <button
-              type="button"
-              onClick={() => setActiveAdminTab('Create Exam')}
-              className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer transition whitespace-nowrap"
-            >
-              Create Exam
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowCustomExamModal(true)}
+                className="px-4 py-2 bg-blue-50 hover:bg-blue-100 border border-[#002FA7]/30 text-[#002FA7] text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap touch-manipulation"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>Custom Exam</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveAdminTab('Create Exam')}
+                className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 text-white text-xs font-semibold rounded-lg cursor-pointer transition whitespace-nowrap"
+              >
+                Create Exam
+              </button>
+            </div>
           </div>
         ) : (
           <div className="divide-y divide-slate-100 border-t border-slate-100">
@@ -572,6 +606,8 @@ export const AdminDashboard: React.FC = () => {
                       <span>Class {ex.targetClass || '11th'}</span>
                       <span className="mx-1.5 text-slate-300">·</span>
                       <span>{qCount} Questions</span>
+                      <span className="mx-1.5 text-slate-300">·</span>
+                      <span className="font-semibold text-[#002FA7]">{ex.totalMarks || (qCount * (ex.positiveMarks ?? 4))} Marks</span>
                       <span className="mx-1.5 text-slate-300">·</span>
                       <span>{ex.durationMinutes || 60} mins</span>
                     </div>
@@ -976,6 +1012,11 @@ export const AdminDashboard: React.FC = () => {
           </div>
         </div>
       )}
+
+      <CustomExamModal
+        isOpen={showCustomExamModal}
+        onClose={() => setShowCustomExamModal(false)}
+      />
     </div>
   );
 };
