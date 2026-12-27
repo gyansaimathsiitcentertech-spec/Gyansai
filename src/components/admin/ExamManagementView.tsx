@@ -30,9 +30,17 @@ import {
   ChevronRight,
   ArrowLeft,
   LayoutGrid,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Calendar
 } from 'lucide-react';
 import { CustomExamModal } from './CustomExamModal';
+import {
+  getQuestionDateKey,
+  formatDateKeyLabel,
+  getUploadDateSummary,
+  matchesQuestionDateFilter,
+  sortQuestionsNewestFirst
+} from '../../utils/questionDate';
 import { Exam, ExamFolder, ExamSection, Question } from '../../types';
 import { MathText } from '../../utils/mathRenderer';
 import {
@@ -142,6 +150,9 @@ export const ExamManagementView: React.FC = () => {
   const [bankSearch, setBankSearch] = useState('');
   const [bankSubject, setBankSubject] = useState('All');
   const [bankClassFilter, setBankClassFilter] = useState<'All' | '11th' | '12th' | 'CET'>('All');
+  const [bankDateFilter, setBankDateFilter] = useState('all');
+  const [bankDateFrom, setBankDateFrom] = useState('');
+  const [bankDateTo, setBankDateTo] = useState('');
 
   // Inline Create & Attach Question state
   const [showCreateQuestionInline, setShowCreateQuestionInline] = useState(false);
@@ -953,9 +964,11 @@ export const ExamManagementView: React.FC = () => {
     setManagingQuestionsExam(null);
   };
 
+  const bankUploadDateSummary = useMemo(() => getUploadDateSummary(questions), [questions]);
+
   const filteredBankQuestions = useMemo(() => {
     const query = bankSearch.toLowerCase().trim();
-    return questions.filter(q => {
+    const matched = questions.filter(q => {
       const matchSub = bankSubject === 'All' || q.subject === bankSubject;
       const matchSearch = !query ||
         q.questionText.toLowerCase().includes(query) ||
@@ -964,9 +977,11 @@ export const ExamManagementView: React.FC = () => {
         (q.tag && q.tag.toLowerCase().includes(query));
 
       const matchClass = matchesQuestionCategoryFilter(q, bankClassFilter);
-      return matchSub && matchSearch && matchClass;
+      const matchDate = matchesQuestionDateFilter(q, bankDateFilter, bankDateFrom, bankDateTo);
+      return matchSub && matchSearch && matchClass && matchDate;
     });
-  }, [questions, bankSearch, bankSubject, bankClassFilter]);
+    return sortQuestionsNewestFirst(matched);
+  }, [questions, bankSearch, bankSubject, bankClassFilter, bankDateFilter, bankDateFrom, bankDateTo]);
 
   return (
     <div className="space-y-6 font-sans text-xs">
@@ -3001,6 +3016,101 @@ export const ExamManagementView: React.FC = () => {
                         MHT-CET Math ({questions.filter(q => matchesQuestionCategoryFilter(q, 'CET')).length})
                       </button>
                     </div>
+
+                    {/* Upload Date Filter Bar (for bulk-adding latest uploaded questions) */}
+                    <div className="pt-2 border-t border-gray-100 space-y-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] font-bold text-gray-600 inline-flex items-center gap-1">
+                          <Calendar className="w-3.5 h-3.5 text-[#002FA7]" />
+                          <span>Upload Date:</span>
+                        </span>
+                        <select
+                          value={bankDateFilter}
+                          onChange={e => {
+                            const val = e.target.value;
+                            setBankDateFilter(val);
+                            if (val !== 'custom') {
+                              setBankDateFrom('');
+                              setBankDateTo('');
+                            }
+                          }}
+                          className="px-2.5 py-1 bg-white border border-gray-300 rounded text-xs font-medium text-gray-800 focus:outline-none focus:border-[#002FA7]"
+                        >
+                          <option value="all">All Dates ({questions.length})</option>
+                          <option value="today">Today</option>
+                          <option value="yesterday">Yesterday</option>
+                          <option value="last7">Last 7 Days</option>
+                          <option value="last30">Last 30 Days</option>
+                          <option value="custom">Custom Date Range...</option>
+                          {bankUploadDateSummary.length > 0 && (
+                            <optgroup label="Exact Uploaded Dates">
+                              {bankUploadDateSummary.map(item => (
+                                <option key={item.dateKey} value={item.dateKey}>
+                                  {item.label} ({item.count})
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                        </select>
+
+                        {bankDateFilter === 'custom' && (
+                          <>
+                            <input
+                              type="date"
+                              value={bankDateFrom}
+                              onChange={e => setBankDateFrom(e.target.value)}
+                              className="px-2 py-1 border border-gray-300 rounded text-xs bg-white"
+                              aria-label="From date"
+                            />
+                            <span className="text-gray-400 text-[11px]">to</span>
+                            <input
+                              type="date"
+                              value={bankDateTo}
+                              onChange={e => setBankDateTo(e.target.value)}
+                              className="px-2 py-1 border border-gray-300 rounded text-xs bg-white"
+                              aria-label="To date"
+                            />
+                          </>
+                        )}
+
+                        {bankDateFilter !== 'all' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBankDateFilter('all');
+                              setBankDateFrom('');
+                              setBankDateTo('');
+                            }}
+                            className="text-[11px] font-semibold text-[#002FA7] hover:underline cursor-pointer"
+                          >
+                            Reset Date
+                          </button>
+                        )}
+                      </div>
+
+                      {bankUploadDateSummary.length > 0 && (
+                        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                          {bankUploadDateSummary.slice(0, 8).map(item => (
+                            <button
+                              key={item.dateKey}
+                              type="button"
+                              onClick={() => {
+                                setBankDateFilter(item.dateKey);
+                                setBankDateFrom('');
+                                setBankDateTo('');
+                              }}
+                              className={`px-2 py-0.5 rounded text-[11px] font-semibold border whitespace-nowrap shrink-0 cursor-pointer transition touch-manipulation ${
+                                bankDateFilter === item.dateKey
+                                  ? 'bg-[#002FA7] text-white border-[#002FA7]'
+                                  : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                              }`}
+                            >
+                              {item.label} <span className={bankDateFilter === item.dateKey ? 'text-blue-200' : 'text-gray-400'}>({item.count})</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   {/* Question Checklist */}
@@ -3029,7 +3139,7 @@ export const ExamManagementView: React.FC = () => {
                               className="mt-1 rounded text-[#002FA7] focus:ring-0 cursor-pointer"
                             />
                             <div className="flex-1 space-y-1">
-                              <div className="flex items-center space-x-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="font-mono text-xs font-bold text-gray-900">
                                   [{q.code}]
                                 </span>
@@ -3038,6 +3148,10 @@ export const ExamManagementView: React.FC = () => {
                                 </span>
                                 <span className="text-[10px] text-gray-500 font-mono">
                                   &bull; {q.subject || 'Mathematics'} &bull; +{q.marksPositive || 4} Marks
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-mono text-[10px] inline-flex items-center gap-0.5">
+                                  <Calendar className="w-2.5 h-2.5 text-amber-600" />
+                                  {formatDateKeyLabel(getQuestionDateKey(q))}
                                 </span>
                               </div>
                               {getMeaningfulQuestionText(q) ? (

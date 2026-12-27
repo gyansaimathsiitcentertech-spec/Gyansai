@@ -9,7 +9,8 @@ import {
   Search,
   Share2,
   RefreshCw,
-  Check
+  Check,
+  Calendar
 } from 'lucide-react';
 import { usePortal } from '../../context/PortalContext';
 import { Exam, ExamFolder } from '../../types';
@@ -21,6 +22,13 @@ import {
   normalizeStreamFolder
 } from '../../utils/examFolders';
 import { getMeaningfulQuestionText, getQuestionImageSrc, resolveQuestionType } from '../../utils/imageCompress';
+import {
+  getQuestionDateKey,
+  formatDateKeyLabel,
+  getUploadDateSummary,
+  matchesQuestionDateFilter,
+  sortQuestionsNewestFirst
+} from '../../utils/questionDate';
 
 interface CustomExamModalProps {
   isOpen: boolean;
@@ -116,6 +124,9 @@ export const CustomExamModal: React.FC<CustomExamModalProps> = ({
   const [instructionsText, setInstructionsText] = useState('');
   const [selectedQuestionIds, setSelectedQuestionIds] = useState<string[]>([]);
   const [questionSearch, setQuestionSearch] = useState('');
+  const [questionDateFilter, setQuestionDateFilter] = useState('all');
+  const [questionDateFrom, setQuestionDateFrom] = useState('');
+  const [questionDateTo, setQuestionDateTo] = useState('');
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
 
@@ -164,6 +175,9 @@ export const CustomExamModal: React.FC<CustomExamModalProps> = ({
     setInstructionsText('');
     setSelectedQuestionIds([]);
     setQuestionSearch('');
+    setQuestionDateFilter('all');
+    setQuestionDateFrom('');
+    setQuestionDateTo('');
     setSelectedBatchIds([]);
     setError(null);
   }, [isOpen, initialTargetClass, initialExamCategory, initialFolderName, initialFolderId]);
@@ -180,9 +194,14 @@ export const CustomExamModal: React.FC<CustomExamModalProps> = ({
   const classLabel =
     CLASS_OPTIONS.find(c => c.value === targetClass)?.label || `Class ${targetClass}`;
 
+  const uploadDateSummary = useMemo(() => getUploadDateSummary(questions), [questions]);
+
   const filteredQuestions = useMemo(() => {
     const term = questionSearch.trim().toLowerCase();
-    return questions.filter(q => {
+    const matched = questions.filter(q => {
+      if (!matchesQuestionDateFilter(q, questionDateFilter, questionDateFrom, questionDateTo)) {
+        return false;
+      }
       if (!term) return true;
       return (
         (q.code || '').toLowerCase().includes(term) ||
@@ -191,7 +210,21 @@ export const CustomExamModal: React.FC<CustomExamModalProps> = ({
         (q.questionText || '').toLowerCase().includes(term)
       );
     });
-  }, [questions, questionSearch]);
+    return sortQuestionsNewestFirst(matched);
+  }, [questions, questionSearch, questionDateFilter, questionDateFrom, questionDateTo]);
+
+  const filteredQIds = filteredQuestions.map(q => q.id);
+  const allFilteredQSelected =
+    filteredQIds.length > 0 && filteredQIds.every(id => selectedQuestionIds.includes(id));
+
+  const handleToggleAllFilteredQuestions = () => {
+    if (allFilteredQSelected) {
+      const fSet = new Set(filteredQIds);
+      setSelectedQuestionIds(prev => prev.filter(id => !fSet.has(id)));
+    } else {
+      setSelectedQuestionIds(prev => Array.from(new Set([...prev, ...filteredQIds])));
+    }
+  };
 
   const matchingStudents = useMemo(() => {
     return users.filter(u => {
@@ -843,33 +876,163 @@ export const CustomExamModal: React.FC<CustomExamModalProps> = ({
           {/* TAB 2: QUESTIONS */}
           {activeTab === 'questions' && (
             <div className="space-y-3">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div className="relative flex-1">
+              {/* Search + Date Dropdown + Select All */}
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                <div className="relative flex-1 min-w-0">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
                     value={questionSearch}
                     onChange={e => setQuestionSearch(e.target.value)}
-                    placeholder="Search question bank by topic, code, or text..."
+                    placeholder="Search topic, code, or text..."
                     className="w-full pl-9 pr-3 py-2 border border-slate-300 rounded-lg text-base sm:text-xs focus:outline-none focus:border-[#002FA7]"
                   />
                 </div>
-                <div className="text-xs font-mono text-slate-600 shrink-0 tabular-nums">
-                  Selected: <strong className="text-[#002FA7]">{selectedQuestionIds.length}</strong> Qs
-                  <span className="mx-1.5 text-slate-300">·</span>
-                  Est. <strong className="text-emerald-700">{estimatedTotalMarks}</strong> Marks
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <div className="relative">
+                    <Calendar className="w-3.5 h-3.5 text-[#002FA7] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <select
+                      value={questionDateFilter}
+                      onChange={e => {
+                        const val = e.target.value;
+                        setQuestionDateFilter(val);
+                        if (val !== 'custom') {
+                          setQuestionDateFrom('');
+                          setQuestionDateTo('');
+                        }
+                      }}
+                      aria-label="Filter questions by upload date"
+                      className="pl-8 pr-3 py-2 border border-slate-300 rounded-lg bg-white text-base sm:text-xs font-medium text-slate-800 focus:outline-none focus:border-[#002FA7]"
+                    >
+                      <option value="all">All Dates ({questions.length})</option>
+                      <option value="today">Today</option>
+                      <option value="yesterday">Yesterday</option>
+                      <option value="last7">Last 7 Days</option>
+                      <option value="last30">Last 30 Days</option>
+                      <option value="custom">Custom Range...</option>
+                      {uploadDateSummary.length > 0 && (
+                        <optgroup label="Exact Uploaded Dates">
+                          {uploadDateSummary.map(item => (
+                            <option key={item.dateKey} value={item.dateKey}>
+                              {item.label} ({item.count})
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </select>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleToggleAllFilteredQuestions}
+                    disabled={filteredQuestions.length === 0}
+                    className={`px-3 py-2 rounded-lg text-xs font-bold border whitespace-nowrap shrink-0 cursor-pointer transition disabled:opacity-50 touch-manipulation ${
+                      allFilteredQSelected
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-blue-50 text-[#002FA7] border-[#002FA7]/30 hover:bg-blue-100'
+                    }`}
+                  >
+                    {allFilteredQSelected
+                      ? 'Unselect All'
+                      : `Select All (${filteredQuestions.length})`}
+                  </button>
+                </div>
+              </div>
+
+              {/* Optional Custom Date Range */}
+              {questionDateFilter === 'custom' && (
+                <div className="grid grid-cols-2 gap-2 p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 mb-1">From Date</label>
+                    <input
+                      type="date"
+                      value={questionDateFrom}
+                      onChange={e => setQuestionDateFrom(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-base sm:text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 mb-1">To Date</label>
+                    <input
+                      type="date"
+                      value={questionDateTo}
+                      onChange={e => setQuestionDateTo(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-base sm:text-xs"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Quick Uploaded Date Chips + Selected Counter */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-1 border-b border-slate-100">
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuestionDateFilter('all');
+                      setQuestionDateFrom('');
+                      setQuestionDateTo('');
+                    }}
+                    className={`px-2 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap shrink-0 cursor-pointer transition touch-manipulation ${
+                      questionDateFilter === 'all'
+                        ? 'bg-[#002FA7] text-white border-[#002FA7]'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    All ({questions.length})
+                  </button>
+                  {uploadDateSummary.slice(0, 8).map(item => (
+                    <button
+                      key={item.dateKey}
+                      type="button"
+                      onClick={() => {
+                        setQuestionDateFilter(item.dateKey);
+                        setQuestionDateFrom('');
+                        setQuestionDateTo('');
+                      }}
+                      className={`px-2 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap shrink-0 cursor-pointer transition touch-manipulation ${
+                        questionDateFilter === item.dateKey
+                          ? 'bg-[#002FA7] text-white border-[#002FA7]'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {item.label} <span className={questionDateFilter === item.dateKey ? 'text-blue-200' : 'text-slate-400'}>({item.count})</span>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="text-[11px] font-mono text-slate-600 shrink-0 tabular-nums flex items-center gap-2">
+                  <span>
+                    Selected: <strong className="text-[#002FA7]">{selectedQuestionIds.length}</strong> Qs
+                    <span className="mx-1 text-slate-300">·</span>
+                    <strong className="text-emerald-700">{estimatedTotalMarks}</strong> Marks
+                  </span>
+                  {selectedQuestionIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedQuestionIds([])}
+                      className="text-red-600 hover:underline font-semibold cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
                 </div>
               </div>
 
               {filteredQuestions.length === 0 ? (
                 <div className="py-10 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-xl bg-slate-50/50">
-                  No questions match your search. You can also create the folder first and upload questions right after.
+                  No questions match this date or search filter.
                 </div>
               ) : (
                 <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
-                  {filteredQuestions.slice(0, 80).map(q => {
+                  {(questionDateFilter === 'all' && !questionSearch.trim()
+                    ? filteredQuestions.slice(0, 120)
+                    : filteredQuestions
+                  ).map(q => {
                     const checked = selectedQuestionIds.includes(q.id);
                     const meaningful = getMeaningfulQuestionText(q);
+                    const dateLabel = formatDateKeyLabel(getQuestionDateKey(q));
                     return (
                       <button
                         key={q.id}
@@ -901,6 +1064,10 @@ export const CustomExamModal: React.FC<CustomExamModalProps> = ({
                                 <span className="text-slate-500 truncate">{q.topic}</span>
                               </>
                             )}
+                            <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-mono text-[10px] inline-flex items-center gap-0.5">
+                              <Calendar className="w-2.5 h-2.5 text-amber-600" />
+                              {dateLabel}
+                            </span>
                           </div>
                           <div className="text-xs text-slate-800 line-clamp-2">
                             {meaningful || 'Image Question'}
@@ -912,6 +1079,11 @@ export const CustomExamModal: React.FC<CustomExamModalProps> = ({
                       </button>
                     );
                   })}
+                  {questionDateFilter === 'all' && !questionSearch.trim() && filteredQuestions.length > 120 && (
+                    <div className="text-center text-[11px] text-slate-500 py-2">
+                      Showing latest 120 of {filteredQuestions.length} questions — pick a date above to view all from that day.
+                    </div>
+                  )}
                 </div>
               )}
             </div>

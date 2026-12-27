@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useMemo, useEffect } from 'react';
 import { usePortal } from '../../context/PortalContext';
 import {
   Upload,
@@ -12,7 +12,10 @@ import {
   Zap,
   CheckCircle2,
   Loader2,
-  KeyRound
+  KeyRound,
+  Calendar,
+  AlertTriangle,
+  Layers
 } from 'lucide-react';
 import { Question } from '../../types';
 import {
@@ -35,6 +38,57 @@ interface BulkImageItem {
   topic: string;
 }
 
+interface BulkDeleteRequest {
+  ids: string[];
+  label: string;
+}
+
+const getTodayKey = (offsetDays = 0): string => {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
+const getQuestionDateKey = (q: Question): string => {
+  const raw = (q.createdAt || '').trim();
+  if (raw) {
+    const isoMatch = raw.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (isoMatch) return isoMatch[1];
+    const parsed = Date.parse(raw);
+    if (!Number.isNaN(parsed)) {
+      const d = new Date(parsed);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+  }
+  const idMatch = (q.id || '').match(/^q-(\d{13})-/);
+  if (idMatch) {
+    const d = new Date(Number(idMatch[1]));
+    if (!Number.isNaN(d.getTime())) {
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+  }
+  return 'unknown';
+};
+
+const formatDateKeyLabel = (dateKey: string): string => {
+  if (dateKey === 'unknown') return 'Earlier / Undated';
+  const today = getTodayKey(0);
+  const yesterday = getTodayKey(-1);
+  const [y, m, d] = dateKey.split('-').map(Number);
+  const parsed = new Date(y, (m || 1) - 1, d || 1);
+  const formatted = parsed.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric'
+  });
+  if (dateKey === today) return `Today (${formatted})`;
+  if (dateKey === yesterday) return `Yesterday (${formatted})`;
+  return formatted;
+};
+
 export const QuestionBankView: React.FC = () => {
   const {
     questions,
@@ -44,6 +98,7 @@ export const QuestionBankView: React.FC = () => {
     addQuestionsBatch,
     updateQuestion,
     deleteQuestion,
+    deleteQuestionsBulk,
     attachQuestionsToExam,
     setActiveTargetExamIdForQuestion,
     setActiveTargetFolderIdForQuestion,
@@ -56,7 +111,15 @@ export const QuestionBankView: React.FC = () => {
   const [diffFilter, setDiffFilter] = useState('All');
   const [folderFilter, setFolderFilter] = useState('All folders');
   const [classFilter, setClassFilter] = useState('All');
+  const [dateFilter, setDateFilter] = useState<string>('all');
+  const [dateFrom, setDateFrom] = useState<string>('');
+  const [dateTo, setDateTo] = useState<string>('');
+  const [groupByDate, setGroupByDate] = useState<boolean>(true);
   const [searchText, setSearchText] = useState('');
+
+  // Multi-select & Bulk Delete state
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkDeleteConfirm, setBulkDeleteConfirm] = useState<BulkDeleteRequest | null>(null);
 
   // Modals state
   const [editingQuestion, setEditingQuestion] = useState<Question | null>(null);
@@ -112,7 +175,32 @@ export const QuestionBankView: React.FC = () => {
 
   const handleDelete = (q: Question) => {
     deleteQuestion(q.id);
-    showToast('Question deleted from Question Bank.');
+    setSelectedIds(prev => prev.filter(id => id !== q.id));
+  };
+
+  useEffect(() => {
+    const validIds = new Set(questions.map(q => q.id));
+    setSelectedIds(prev => {
+      const next = prev.filter(id => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [questions]);
+
+  const toggleSelectQuestion = (id: string) => {
+    setSelectedIds(prev =>
+      prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleConfirmBulkDelete = () => {
+    if (!bulkDeleteConfirm || bulkDeleteConfirm.ids.length === 0) {
+      setBulkDeleteConfirm(null);
+      return;
+    }
+    const deletedSet = new Set(bulkDeleteConfirm.ids);
+    deleteQuestionsBulk(bulkDeleteConfirm.ids);
+    setSelectedIds(prev => prev.filter(id => !deletedSet.has(id)));
+    setBulkDeleteConfirm(null);
   };
 
   const handleSaveEdit = (e: React.FormEvent) => {
@@ -274,7 +362,28 @@ export const QuestionBankView: React.FC = () => {
     setQuickAssignModalOpen(false);
   };
 
-  // Filtered list with real folderFilter and classFilter support
+  // Upload date breakdown (newest first) across all questions
+  const uploadDateSummary = useMemo(() => {
+    const counts = new Map<string, number>();
+    questions.forEach(q => {
+      const key = getQuestionDateKey(q);
+      counts.set(key, (counts.get(key) || 0) + 1);
+    });
+    return Array.from(counts.entries())
+      .map(([dateKey, count]) => ({ dateKey, count, label: formatDateKeyLabel(dateKey) }))
+      .sort((a, b) => {
+        if (a.dateKey === 'unknown') return 1;
+        if (b.dateKey === 'unknown') return -1;
+        return b.dateKey.localeCompare(a.dateKey);
+      });
+  }, [questions]);
+
+  const todayKey = getTodayKey(0);
+  const yesterdayKey = getTodayKey(-1);
+  const last7Key = getTodayKey(-6);
+  const last30Key = getTodayKey(-29);
+
+  // Filtered list with real folderFilter, classFilter, and date-wise upload filter support
   const selectedFolderObj = folders.find(f => f.name === folderFilter);
   const folderExamQuestionIds = new Set<string>();
   if (folderFilter !== 'All folders') {
@@ -294,13 +403,75 @@ export const QuestionBankView: React.FC = () => {
       (selectedFolderObj && q.folderId === selectedFolderObj.id) ||
       folderExamQuestionIds.has(q.id);
     const matchClass = matchesQuestionCategoryFilter(q, classFilter);
+    const qDateKey = getQuestionDateKey(q);
+    let matchDate = true;
+    if (dateFilter === 'today') {
+      matchDate = qDateKey === todayKey;
+    } else if (dateFilter === 'yesterday') {
+      matchDate = qDateKey === yesterdayKey;
+    } else if (dateFilter === 'last7') {
+      matchDate = qDateKey !== 'unknown' && qDateKey >= last7Key && qDateKey <= todayKey;
+    } else if (dateFilter === 'last30') {
+      matchDate = qDateKey !== 'unknown' && qDateKey >= last30Key && qDateKey <= todayKey;
+    } else if (dateFilter === 'custom') {
+      if (dateFrom && (qDateKey === 'unknown' || qDateKey < dateFrom)) matchDate = false;
+      if (dateTo && (qDateKey === 'unknown' || qDateKey > dateTo)) matchDate = false;
+    } else if (dateFilter !== 'all') {
+      matchDate = qDateKey === dateFilter;
+    }
+
     const matchText = !searchText.trim() ||
       q.questionText.toLowerCase().includes(searchText.toLowerCase()) ||
       q.topic.toLowerCase().includes(searchText.toLowerCase()) ||
       q.code.toLowerCase().includes(searchText.toLowerCase()) ||
       (q.folderName && q.folderName.toLowerCase().includes(searchText.toLowerCase()));
-    return matchSubject && matchDiff && matchFolder && matchClass && matchText;
+    return matchSubject && matchDiff && matchFolder && matchClass && matchDate && matchText;
   });
+
+  const groupedByDate = useMemo(() => {
+    const groups = new Map<string, Question[]>();
+    filteredQuestions.forEach(q => {
+      const key = getQuestionDateKey(q);
+      const list = groups.get(key) || [];
+      list.push(q);
+      groups.set(key, list);
+    });
+    return Array.from(groups.entries())
+      .map(([dateKey, items]) => ({
+        dateKey,
+        label: formatDateKeyLabel(dateKey),
+        items
+      }))
+      .sort((a, b) => {
+        if (a.dateKey === 'unknown') return 1;
+        if (b.dateKey === 'unknown') return -1;
+        return b.dateKey.localeCompare(a.dateKey);
+      });
+  }, [filteredQuestions]);
+
+  const filteredIds = filteredQuestions.map(q => q.id);
+  const selectedInViewCount = filteredIds.filter(id => selectedIds.includes(id)).length;
+  const allFilteredSelected = filteredIds.length > 0 && selectedInViewCount === filteredIds.length;
+
+  const handleToggleSelectAllFiltered = () => {
+    if (allFilteredSelected) {
+      const filteredSet = new Set(filteredIds);
+      setSelectedIds(prev => prev.filter(id => !filteredSet.has(id)));
+    } else {
+      setSelectedIds(prev => Array.from(new Set([...prev, ...filteredIds])));
+    }
+  };
+
+  const handleToggleSelectDateGroup = (items: Question[]) => {
+    const ids = items.map(q => q.id);
+    const allPicked = ids.length > 0 && ids.every(id => selectedIds.includes(id));
+    if (allPicked) {
+      const groupSet = new Set(ids);
+      setSelectedIds(prev => prev.filter(id => !groupSet.has(id)));
+    } else {
+      setSelectedIds(prev => Array.from(new Set([...prev, ...ids])));
+    }
+  };
 
   return (
     <div className="space-y-6 font-sans text-xs">
@@ -459,6 +630,69 @@ export const QuestionBankView: React.FC = () => {
           </select>
         </div>
 
+        {/* Upload Date Filter */}
+        <div className="min-w-[165px]">
+          <label className="block text-[11px] font-medium text-gray-600 mb-1 flex items-center space-x-1">
+            <Calendar className="w-3 h-3 text-[#002FA7]" />
+            <span>Upload Date</span>
+          </label>
+          <select
+            value={dateFilter}
+            onChange={e => {
+              const val = e.target.value;
+              setDateFilter(val);
+              if (val !== 'custom') {
+                setDateFrom('');
+                setDateTo('');
+              }
+            }}
+            className="w-full px-3 py-2 border border-gray-300 rounded text-xs bg-white text-gray-800 focus:outline-none focus:border-blue-600"
+          >
+            <option value="all">All Dates ({questions.length})</option>
+            <option value="today">Today</option>
+            <option value="yesterday">Yesterday</option>
+            <option value="last7">Last 7 Days</option>
+            <option value="last30">Last 30 Days</option>
+            <option value="custom">Custom Date Range...</option>
+            {uploadDateSummary.length > 0 && (
+              <optgroup label="Exact Uploaded Dates">
+                {uploadDateSummary.map(item => (
+                  <option key={item.dateKey} value={item.dateKey}>
+                    {item.label} ({item.count})
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </select>
+        </div>
+
+        {dateFilter === 'custom' && (
+          <>
+            <div className="min-w-[135px]">
+              <label className="block text-[11px] font-medium text-gray-600 mb-1">
+                From Date
+              </label>
+              <input
+                type="date"
+                value={dateFrom}
+                onChange={e => setDateFrom(e.target.value)}
+                className="w-full px-2.5 py-2 border border-gray-300 rounded text-base sm:text-xs bg-white text-gray-800 focus:outline-none focus:border-blue-600"
+              />
+            </div>
+            <div className="min-w-[135px]">
+              <label className="block text-[11px] font-medium text-gray-600 mb-1">
+                To Date
+              </label>
+              <input
+                type="date"
+                value={dateTo}
+                onChange={e => setDateTo(e.target.value)}
+                className="w-full px-2.5 py-2 border border-gray-300 rounded text-base sm:text-xs bg-white text-gray-800 focus:outline-none focus:border-blue-600"
+              />
+            </div>
+          </>
+        )}
+
         {/* Search */}
         <div className="flex-1 min-w-[200px]">
           <label className="block text-[11px] font-medium text-gray-600 mb-1">
@@ -482,7 +716,11 @@ export const QuestionBankView: React.FC = () => {
               setDiffFilter('All');
               setFolderFilter('All folders');
               setClassFilter('All');
+              setDateFilter('all');
+              setDateFrom('');
+              setDateTo('');
               setSearchText('');
+              setSelectedIds([]);
               showToast('Filters reset.');
             }}
             className="px-4 py-2 bg-white border border-gray-300 hover:bg-gray-50 text-gray-800 rounded text-xs font-medium cursor-pointer"
@@ -490,130 +728,362 @@ export const QuestionBankView: React.FC = () => {
             Reset
           </button>
         </div>
+
+        {/* Quick Uploaded Date Chips Strip */}
+        {uploadDateSummary.length > 0 && (
+          <div className="w-full pt-3 mt-1 border-t border-gray-100 flex items-center gap-1.5 overflow-x-auto pb-0.5">
+            <span className="text-[11px] font-semibold text-gray-500 whitespace-nowrap shrink-0 flex items-center gap-1 mr-1">
+              <Calendar className="w-3 h-3 text-gray-400" />
+              <span>Uploaded on:</span>
+            </span>
+
+            <button
+              type="button"
+              onClick={() => {
+                setDateFilter('all');
+                setDateFrom('');
+                setDateTo('');
+              }}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap shrink-0 cursor-pointer transition touch-manipulation ${
+                dateFilter === 'all'
+                  ? 'bg-[#002FA7] text-white border-[#002FA7]'
+                  : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+              }`}
+            >
+              All Dates ({questions.length})
+            </button>
+
+            {uploadDateSummary.slice(0, 10).map(item => (
+              <button
+                key={item.dateKey}
+                type="button"
+                onClick={() => {
+                  setDateFilter(item.dateKey);
+                  setDateFrom('');
+                  setDateTo('');
+                }}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap shrink-0 cursor-pointer transition touch-manipulation ${
+                  dateFilter === item.dateKey
+                    ? 'bg-[#002FA7] text-white border-[#002FA7]'
+                    : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                }`}
+              >
+                {item.label} <span className={dateFilter === item.dateKey ? 'text-blue-200' : 'text-gray-400'}>({item.count})</span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
-      {/* Question Cards List - Dynamic and Deletable */}
+      {/* Bulk Selection & View Mode Bar */}
+      {filteredQuestions.length > 0 && (
+        <div
+          className={`rounded-lg border px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 transition ${
+            selectedIds.length > 0
+              ? 'bg-blue-50/80 border-[#002FA7]/35'
+              : 'bg-white border-gray-200'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex items-center gap-2 cursor-pointer select-none touch-manipulation">
+              <input
+                type="checkbox"
+                checked={allFilteredSelected}
+                onChange={handleToggleSelectAllFiltered}
+                className="w-4 h-4 rounded border-gray-300 text-[#002FA7] focus:ring-[#002FA7] cursor-pointer"
+              />
+              <span className="text-xs font-semibold text-gray-800">
+                Select All Matching ({filteredQuestions.length})
+              </span>
+            </label>
+
+            {selectedIds.length > 0 && (
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded bg-[#002FA7] text-white font-mono text-[11px] font-bold">
+                  {selectedIds.length} selected
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds([])}
+                  className="text-xs font-semibold text-gray-600 hover:text-gray-900 underline cursor-pointer"
+                >
+                  Clear
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {selectedIds.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuickAssignExamId(exams[0]?.id || '');
+                    setQuickAssignSelectedIds(selectedIds);
+                    setQuickAssignModalOpen(true);
+                  }}
+                  className="px-3 py-1.5 bg-white border border-[#002FA7]/30 hover:bg-blue-50 text-[#002FA7] font-semibold rounded-md text-xs inline-flex items-center gap-1.5 cursor-pointer transition touch-manipulation"
+                >
+                  <Zap className="w-3.5 h-3.5" />
+                  <span>Assign Selected ({selectedIds.length})</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setBulkDeleteConfirm({
+                      ids: selectedIds,
+                      label:
+                        selectedIds.length === 1
+                          ? '1 selected question'
+                          : `${selectedIds.length} selected questions`
+                    })
+                  }
+                  className="px-3.5 py-1.5 bg-red-600 hover:bg-red-700 text-white font-bold rounded-md text-xs inline-flex items-center gap-1.5 cursor-pointer transition shadow-2xs touch-manipulation"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete Selected ({selectedIds.length})</span>
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setGroupByDate(prev => !prev)}
+              className={`px-3 py-1.5 rounded-md border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition touch-manipulation ${
+                groupByDate
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+              }`}
+              title="Toggle date-wise grouped view"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>{groupByDate ? 'Grouped by Date' : 'Flat List'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Question Cards List - Date-wise Grouped or Flat, Selectable & Bulk Deletable */}
       {filteredQuestions.length === 0 ? (
         <div className="bg-white border border-gray-200 rounded p-12 text-center text-gray-500">
           No questions found matching your filter.
         </div>
       ) : (
-        <div className="space-y-4">
-          {filteredQuestions.map((q, idx) => (
-            <div
-              key={q.id}
-              className="bg-white border border-gray-200 rounded-sm p-5 space-y-4 shadow-2xs hover:border-gray-300 transition"
-            >
-              {/* Top row tags & actions */}
-              <div className="flex items-center justify-between">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="px-2.5 py-0.5 bg-gray-100 text-gray-700 border border-gray-200 rounded font-mono text-[11px]">
-                    {q.subject}
-                  </span>
+        (() => {
+          const renderQuestionCard = (q: Question, idx: number) => {
+            const isSelected = selectedIds.includes(q.id);
+            const dateKey = getQuestionDateKey(q);
+            return (
+              <div
+                key={q.id}
+                className={`bg-white border rounded-sm p-5 space-y-4 shadow-2xs transition ${
+                  isSelected
+                    ? 'border-[#002FA7] ring-1 ring-[#002FA7]/20 bg-blue-50/15'
+                    : 'border-gray-200 hover:border-gray-300'
+                }`}
+              >
+                {/* Top row tags & actions */}
+                <div className="flex items-start sm:items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <label
+                      className="inline-flex items-center cursor-pointer mr-0.5 touch-manipulation"
+                      title="Select question for bulk action"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onChange={() => toggleSelectQuestion(q.id)}
+                        className="w-4 h-4 rounded border-gray-300 text-[#002FA7] focus:ring-[#002FA7] cursor-pointer"
+                      />
+                    </label>
 
-                  <span className="px-2 py-0.5 bg-[#002FA7] text-white font-mono text-[11px] font-bold rounded flex items-center space-x-1">
-                    <span className="w-2 h-2 bg-blue-300 rounded-2xs inline-block"></span>
-                    <span>{q.tag || 'JEE'}</span>
-                  </span>
-
-                  {q.targetClass && (
-                    <span className="px-2 py-0.5 bg-emerald-50 text-emerald-800 border border-emerald-200 font-mono text-[11px] font-bold rounded">
-                      Class {q.targetClass}
+                    <span className="px-2.5 py-0.5 bg-gray-100 text-gray-700 border border-gray-200 rounded font-mono text-[11px]">
+                      {q.subject}
                     </span>
-                  )}
 
-                  {q.folderName && (
-                    <span className="px-2 py-0.5 bg-blue-50 text-blue-800 border border-blue-200 font-mono text-[11px] rounded flex items-center space-x-1">
-                      <Folder className="w-3 h-3" />
-                      <span>{q.folderName}</span>
+                    <span className="px-2 py-0.5 bg-[#002FA7] text-white font-mono text-[11px] font-bold rounded flex items-center space-x-1">
+                      <span className="w-2 h-2 bg-blue-300 rounded-2xs inline-block"></span>
+                      <span>{q.tag || 'JEE'}</span>
                     </span>
-                  )}
 
-                  <span className="px-2 py-0.5 bg-gray-100 text-gray-600 font-mono text-[11px] rounded border border-gray-200">
-                    {q.difficulty}
-                  </span>
+                    {q.targetClass && (
+                      <span className="px-2 py-0.5 bg-emerald-50 text-emerald-800 border border-emerald-200 font-mono text-[11px] font-bold rounded">
+                        Class {q.targetClass}
+                      </span>
+                    )}
 
-                  <span className="px-2 py-0.5 bg-gray-100 text-gray-600 font-mono text-[11px] rounded border border-gray-200">
-                    +{q.marksPositive} / {q.marksNegative === 0 ? '0' : `-${Math.abs(q.marksNegative)}`}
-                  </span>
+                    {q.folderName && (
+                      <span className="px-2 py-0.5 bg-blue-50 text-blue-800 border border-blue-200 font-mono text-[11px] rounded flex items-center space-x-1">
+                        <Folder className="w-3 h-3" />
+                        <span>{q.folderName}</span>
+                      </span>
+                    )}
+
+                    <span className="px-2 py-0.5 bg-gray-100 text-gray-600 font-mono text-[11px] rounded border border-gray-200">
+                      {q.difficulty}
+                    </span>
+
+                    <span className="px-2 py-0.5 bg-gray-100 text-gray-600 font-mono text-[11px] rounded border border-gray-200">
+                      +{q.marksPositive} / {q.marksNegative === 0 ? '0' : `-${Math.abs(q.marksNegative)}`}
+                    </span>
+
+                    <span className="px-2 py-0.5 bg-amber-50 text-amber-800 border border-amber-200 font-mono text-[11px] rounded inline-flex items-center gap-1">
+                      <Calendar className="w-3 h-3 text-amber-600" />
+                      <span>{formatDateKeyLabel(dateKey)}</span>
+                    </span>
+                  </div>
+
+                  {/* Edit & Delete Icons */}
+                  <div className="flex items-center space-x-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setEditingQuestion(q)}
+                      className="text-gray-400 hover:text-gray-700 cursor-pointer p-1"
+                      title="Edit question"
+                    >
+                      <Edit2 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDelete(q)}
+                      className="text-red-400 hover:text-red-600 cursor-pointer p-1"
+                      title="Delete question"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
 
-                {/* Edit & Delete Icons */}
-                <div className="flex items-center space-x-3">
-                  <button
-                    type="button"
-                    onClick={() => setEditingQuestion(q)}
-                    className="text-gray-400 hover:text-gray-700 cursor-pointer p-1"
-                    title="Edit question"
-                  >
-                    <Edit2 className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDelete(q)}
-                    className="text-red-400 hover:text-red-600 cursor-pointer p-1"
-                    title="Delete question"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                {/* Question Math Text & Original Image */}
+                <div className="p-4 bg-gray-50/70 border border-gray-200 rounded text-gray-900 space-y-3 font-serif text-sm">
+                  {getMeaningfulQuestionText(q) ? (
+                    <div className="leading-relaxed">
+                      <span className="font-sans font-bold text-gray-600 mr-2 text-xs">Q{idx + 1}.</span>
+                      {getMeaningfulQuestionText(q)}
+                      {q.year && <span className="font-mono text-xs text-gray-500 ml-2 font-bold">{q.year}</span>}
+                    </div>
+                  ) : (
+                    <div className="font-sans flex items-center space-x-2 text-xs">
+                      <span className="font-bold text-gray-700">Q{idx + 1}.</span>
+                      <span className="px-2 py-0.5 bg-blue-50 text-[#002FA7] border border-blue-200 rounded font-mono text-[10px] font-bold">
+                        IMAGE QUESTION ({resolveQuestionType(q).toUpperCase()})
+                      </span>
+                      {q.year && <span className="font-mono text-xs text-gray-500 font-bold">{q.year}</span>}
+                    </div>
+                  )}
+
+                  {/* Diagram/Image preview if available */}
+                  {getQuestionImageSrc(q) && (
+                    <div className="pt-2">
+                      <img
+                        src={getQuestionImageSrc(q)}
+                        alt={`Question ${idx + 1} original diagram`}
+                        className="max-h-72 max-w-full rounded border border-gray-300 bg-white object-contain p-1"
+                      />
+                    </div>
+                  )}
+
+                  {q.formulaNote && (
+                    <div className="text-xs font-mono text-blue-800 bg-blue-50/80 p-2 rounded border border-blue-200">
+                      💡 Formula: {q.formulaNote}
+                    </div>
+                  )}
+
+                  {q.options && q.options.length > 0 && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 text-xs font-mono">
+                      {q.options.map((opt, i) => (
+                        <div
+                          key={i}
+                          className={`flex items-center space-x-2 p-1.5 rounded ${
+                            opt.label === q.correctAnswer ? 'bg-green-50 border border-green-200 text-green-900 font-bold' : 'text-gray-800'
+                          }`}
+                        >
+                          <span className="text-gray-500 font-bold">{opt.label}</span>
+                          <span>{opt.text}</span>
+                          {opt.label === q.correctAnswer && <Check className="w-3.5 h-3.5 text-green-600 ml-auto" />}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
+            );
+          };
 
-              {/* Question Math Text & Original Image */}
-              <div className="p-4 bg-gray-50/70 border border-gray-200 rounded text-gray-900 space-y-3 font-serif text-sm">
-                {getMeaningfulQuestionText(q) ? (
-                  <div className="leading-relaxed">
-                    <span className="font-sans font-bold text-gray-600 mr-2 text-xs">Q{idx + 1}.</span>
-                    {getMeaningfulQuestionText(q)}
-                    {q.year && <span className="font-mono text-xs text-gray-500 ml-2 font-bold">{q.year}</span>}
-                  </div>
-                ) : (
-                  <div className="font-sans flex items-center space-x-2 text-xs">
-                    <span className="font-bold text-gray-700">Q{idx + 1}.</span>
-                    <span className="px-2 py-0.5 bg-blue-50 text-[#002FA7] border border-blue-200 rounded font-mono text-[10px] font-bold">
-                      IMAGE QUESTION ({resolveQuestionType(q).toUpperCase()})
-                    </span>
-                    {q.year && <span className="font-mono text-xs text-gray-500 font-bold">{q.year}</span>}
-                  </div>
-                )}
+          if (!groupByDate) {
+            return (
+              <div className="space-y-4">
+                {filteredQuestions.map((q, idx) => renderQuestionCard(q, idx))}
+              </div>
+            );
+          }
 
-                {/* Diagram/Image preview if available */}
-                {getQuestionImageSrc(q) && (
-                  <div className="pt-2">
-                    <img
-                      src={getQuestionImageSrc(q)}
-                      alt={`Question ${idx + 1} original diagram`}
-                      className="max-h-72 max-w-full rounded border border-gray-300 bg-white object-contain p-1"
-                    />
-                  </div>
-                )}
+          return (
+            <div className="space-y-6">
+              {groupedByDate.map(group => {
+                const groupIds = group.items.map(item => item.id);
+                const selectedInGroup = groupIds.filter(id => selectedIds.includes(id)).length;
+                const allGroupSelected = groupIds.length > 0 && selectedInGroup === groupIds.length;
+                return (
+                  <section key={group.dateKey} className="space-y-3">
+                    {/* Date Group Header */}
+                    <div className="bg-slate-50 border border-slate-200 rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                      <label className="inline-flex items-center gap-2.5 cursor-pointer select-none touch-manipulation">
+                        <input
+                          type="checkbox"
+                          checked={allGroupSelected}
+                          onChange={() => handleToggleSelectDateGroup(group.items)}
+                          className="w-4 h-4 rounded border-gray-300 text-[#002FA7] focus:ring-[#002FA7] cursor-pointer"
+                        />
+                        <Calendar className="w-4 h-4 text-[#002FA7] shrink-0" />
+                        <span className="text-xs font-bold text-slate-900">
+                          {group.label}
+                        </span>
+                        <span className="text-xs font-mono text-slate-500">
+                          ({group.items.length} question{group.items.length === 1 ? '' : 's'})
+                        </span>
+                        {selectedInGroup > 0 && (
+                          <span className="px-2 py-0.5 rounded bg-blue-100 text-[#002FA7] font-mono text-[10px] font-bold">
+                            {selectedInGroup} selected
+                          </span>
+                        )}
+                      </label>
 
-                {q.formulaNote && (
-                  <div className="text-xs font-mono text-blue-800 bg-blue-50/80 p-2 rounded border border-blue-200">
-                    💡 Formula: {q.formulaNote}
-                  </div>
-                )}
-
-                {q.options && q.options.length > 0 && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 text-xs font-mono">
-                    {q.options.map((opt, i) => (
-                      <div
-                        key={i}
-                        className={`flex items-center space-x-2 p-1.5 rounded ${
-                          opt.label === q.correctAnswer ? 'bg-green-50 border border-green-200 text-green-900 font-bold' : 'text-gray-800'
-                        }`}
-                      >
-                        <span className="text-gray-500 font-bold">{opt.label}</span>
-                        <span>{opt.text}</span>
-                        {opt.label === q.correctAnswer && <Check className="w-3.5 h-3.5 text-green-600 ml-auto" />}
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleSelectDateGroup(group.items)}
+                          className="px-2.5 py-1 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 rounded text-[11px] font-semibold cursor-pointer transition touch-manipulation"
+                        >
+                          {allGroupSelected ? 'Unselect Date' : 'Select Date'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setBulkDeleteConfirm({
+                              ids: groupIds,
+                              label: `all ${groupIds.length} question${groupIds.length === 1 ? '' : 's'} uploaded on ${group.label}`
+                            })
+                          }
+                          className="px-2.5 py-1 bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 rounded text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition touch-manipulation"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Delete Date ({groupIds.length})</span>
+                        </button>
                       </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+                    </div>
+
+                    <div className="space-y-4">
+                      {group.items.map((q, idx) => renderQuestionCard(q, idx))}
+                    </div>
+                  </section>
+                );
+              })}
             </div>
-          ))}
-        </div>
+          );
+        })()
       )}
 
       {/* Bulk Images Upload Modal */}
@@ -1046,6 +1516,55 @@ export const QuestionBankView: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Delete Confirmation Modal */}
+      {bulkDeleteConfirm && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => setBulkDeleteConfirm(null)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-xl shadow-2xl max-w-md w-full p-5 sm:p-6 space-y-4 font-sans text-xs"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-full bg-red-50 border border-red-200 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5 text-red-600" />
+              </div>
+              <div className="space-y-1 min-w-0">
+                <h3 className="text-base font-bold text-slate-900">
+                  Confirm Bulk Delete
+                </h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Are you sure you want to permanently delete{' '}
+                  <strong className="text-slate-900">{bulkDeleteConfirm.label}</strong>{' '}
+                  from the Question Bank? This action cannot be undone.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setBulkDeleteConfirm(null)}
+                className="w-full sm:w-auto px-4 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 font-semibold rounded-lg cursor-pointer transition touch-manipulation"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmBulkDelete}
+                className="w-full sm:w-auto px-4 py-2 bg-red-600 hover:bg-red-700 text-white font-bold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer transition touch-manipulation"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Yes, Delete {bulkDeleteConfirm.ids.length}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

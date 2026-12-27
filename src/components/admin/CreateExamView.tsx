@@ -19,6 +19,13 @@ import {
   Plus,
   FolderCheck
 } from 'lucide-react';
+import {
+  getQuestionDateKey,
+  formatDateKeyLabel,
+  getUploadDateSummary,
+  matchesQuestionDateFilter,
+  sortQuestionsNewestFirst
+} from '../../utils/questionDate';
 import { ExamSection } from '../../types';
 import {
   getQuestionImageSrc,
@@ -110,6 +117,9 @@ export const CreateExamView: React.FC = () => {
   const [classFilter, setClassFilter] = useState<'All' | '11th' | '12th' | 'CET'>(
     initialCategory === 'MHT-CET' ? 'CET' : initialClass.includes('12') ? '12th' : '11th'
   );
+  const [dateFilter, setDateFilter] = useState('all');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
 
   const realCustomFolders = useMemo(() => getRealCustomFolders(folders), [folders]);
 
@@ -189,8 +199,10 @@ export const CreateExamView: React.FC = () => {
     }
   };
 
+  const uploadDateSummary = useMemo(() => getUploadDateSummary(questions), [questions]);
+
   const filteredQuestions = useMemo(() => {
-    return questions.filter(q => {
+    const matched = questions.filter(q => {
       const matchSub = subjectFilter === 'All' || q.subject === subjectFilter;
       const term = questionSearch.toLowerCase().trim();
       const matchTerm = !term ||
@@ -198,9 +210,11 @@ export const CreateExamView: React.FC = () => {
         q.code.toLowerCase().includes(term) ||
         q.topic.toLowerCase().includes(term);
       const matchClass = matchesQuestionCategoryFilter(q, classFilter);
-      return matchSub && matchTerm && matchClass;
+      const matchDate = matchesQuestionDateFilter(q, dateFilter, dateFrom, dateTo);
+      return matchSub && matchTerm && matchClass && matchDate;
     });
-  }, [questions, subjectFilter, questionSearch, classFilter]);
+    return sortQuestionsNewestFirst(matched);
+  }, [questions, subjectFilter, questionSearch, classFilter, dateFilter, dateFrom, dateTo]);
 
   const handleSelectAllFiltered = () => {
     const filteredIds = filteredQuestions.map(q => q.id);
@@ -808,6 +822,101 @@ export const CreateExamView: React.FC = () => {
                 MHT-CET Math ({questions.filter(q => matchesQuestionCategoryFilter(q, 'CET')).length})
               </button>
             </div>
+
+            {/* Upload Date Filter Bar */}
+            <div className="w-full pt-2 border-t border-slate-200 space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-bold text-slate-600 inline-flex items-center gap-1">
+                  <Calendar className="w-3.5 h-3.5 text-[#002FA7]" />
+                  <span>Upload Date:</span>
+                </span>
+                <select
+                  value={dateFilter}
+                  onChange={e => {
+                    const val = e.target.value;
+                    setDateFilter(val);
+                    if (val !== 'custom') {
+                      setDateFrom('');
+                      setDateTo('');
+                    }
+                  }}
+                  className="px-2.5 py-1 border border-slate-300 rounded text-xs bg-white font-medium text-slate-800 focus:outline-none focus:border-[#002FA7]"
+                >
+                  <option value="all">All Dates ({questions.length})</option>
+                  <option value="today">Today</option>
+                  <option value="yesterday">Yesterday</option>
+                  <option value="last7">Last 7 Days</option>
+                  <option value="last30">Last 30 Days</option>
+                  <option value="custom">Custom Date Range...</option>
+                  {uploadDateSummary.length > 0 && (
+                    <optgroup label="Exact Uploaded Dates">
+                      {uploadDateSummary.map(item => (
+                        <option key={item.dateKey} value={item.dateKey}>
+                          {item.label} ({item.count})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+
+                {dateFilter === 'custom' && (
+                  <>
+                    <input
+                      type="date"
+                      value={dateFrom}
+                      onChange={e => setDateFrom(e.target.value)}
+                      className="px-2 py-1 border border-slate-300 rounded text-xs bg-white"
+                      aria-label="From date"
+                    />
+                    <span className="text-slate-400 text-[11px]">to</span>
+                    <input
+                      type="date"
+                      value={dateTo}
+                      onChange={e => setDateTo(e.target.value)}
+                      className="px-2 py-1 border border-slate-300 rounded text-xs bg-white"
+                      aria-label="To date"
+                    />
+                  </>
+                )}
+
+                {dateFilter !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDateFilter('all');
+                      setDateFrom('');
+                      setDateTo('');
+                    }}
+                    className="text-[11px] font-semibold text-[#002FA7] hover:underline cursor-pointer"
+                  >
+                    Reset Date
+                  </button>
+                )}
+              </div>
+
+              {uploadDateSummary.length > 0 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                  {uploadDateSummary.slice(0, 8).map(item => (
+                    <button
+                      key={item.dateKey}
+                      type="button"
+                      onClick={() => {
+                        setDateFilter(item.dateKey);
+                        setDateFrom('');
+                        setDateTo('');
+                      }}
+                      className={`px-2 py-0.5 rounded text-[11px] font-semibold border whitespace-nowrap shrink-0 cursor-pointer transition touch-manipulation ${
+                        dateFilter === item.dateKey
+                          ? 'bg-[#002FA7] text-white border-[#002FA7]'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {item.label} <span className={dateFilter === item.dateKey ? 'text-blue-200' : 'text-slate-400'}>({item.count})</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Question List */}
@@ -836,13 +945,17 @@ export const CreateExamView: React.FC = () => {
                       className="mt-1 rounded text-[#002FA7] focus:ring-0"
                     />
                     <div className="flex-1 text-xs">
-                      <div className="flex items-center space-x-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-mono font-bold text-[#002FA7]">{q.code}</span>
                         <span className="px-1.5 py-0.2 rounded bg-slate-100 text-[10px] text-slate-600 font-semibold">
                           {q.subject} &bull; {q.topic}
                         </span>
                         <span className="text-[10px] font-bold text-slate-400">
                           ({q.difficulty})
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-mono text-[10px] inline-flex items-center gap-0.5">
+                          <Calendar className="w-2.5 h-2.5 text-amber-600" />
+                          {formatDateKeyLabel(getQuestionDateKey(q))}
                         </span>
                       </div>
                       {getMeaningfulQuestionText(q) ? (

@@ -229,6 +229,7 @@ interface PortalContextType {
   addQuestionsBatch: (qs: Omit<Question, 'id' | 'createdAt'>[]) => Question[];
   updateQuestion: (id: string, data: Partial<Question>) => void;
   deleteQuestion: (id: string) => void;
+  deleteQuestionsBulk: (ids: string[]) => number;
   importQuestions: (newQuestions: Question[]) => void;
 
   folders: ExamFolder[];
@@ -2242,6 +2243,26 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     showToast('Question deleted.');
   };
 
+  const deleteQuestionsBulk = (ids: string[]): number => {
+    const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+    if (uniqueIds.length === 0) return 0;
+    const idSet = new Set(uniqueIds);
+    const toRemove = questionsRef.current.filter(q => idSet.has(q.id));
+    if (toRemove.length === 0) return 0;
+    const tombstoneIds: string[] = [];
+    toRemove.forEach(q => {
+      if (q.id) tombstoneIds.push(q.id);
+      if (q.code) tombstoneIds.push(q.code);
+    });
+    markDeleted('questions', ...tombstoneIds);
+    const next = questionsRef.current.filter(q => !idSet.has(q.id));
+    questionsRef.current = next;
+    saveToStorage('questions', next);
+    setQuestions(next);
+    showToast(`Deleted ${toRemove.length} question${toRemove.length === 1 ? '' : 's'} from Question Bank.`);
+    return toRemove.length;
+  };
+
   const importQuestions = (newQuestions: Question[]) => {
     setQuestions(prev => {
       const next = [...newQuestions, ...prev];
@@ -3297,6 +3318,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         addQuestionsBatch,
         updateQuestion,
         deleteQuestion,
+        deleteQuestionsBulk,
         importQuestions,
         folders,
         addFolder,
