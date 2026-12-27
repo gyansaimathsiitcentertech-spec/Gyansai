@@ -248,9 +248,30 @@ function sanitizeId(raw: unknown, prefix = 'doc'): string {
   return cleaned || `${prefix}-${Date.now()}`;
 }
 
+function stripPgControlChars(val: string): string {
+  return val.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+}
+
+function deepSanitizeForPostgres<T>(value: T): T {
+  if (typeof value === 'string') {
+    return stripPgControlChars(value) as unknown as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => deepSanitizeForPostgres(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object' && !(value instanceof Date)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[stripPgControlChars(k)] = deepSanitizeForPostgres(v);
+    }
+    return out as T;
+  }
+  return value;
+}
+
 function clampStr(val: unknown, max: number): string {
   if (val === undefined || val === null) return '';
-  return String(val).slice(0, max);
+  return stripPgControlChars(String(val)).slice(0, max);
 }
 
 function safeInt(val: unknown, fallback: number, min: number, max: number): number {
@@ -816,7 +837,9 @@ async function sbRest(
   }
   const url = `${cfg.url}/rest/v1/${pathWithQuery}`;
   const method = options.method || 'GET';
-  const bodyStr = options.body !== undefined ? JSON.stringify(options.body) : undefined;
+  const bodyStr = options.body !== undefined
+    ? JSON.stringify(deepSanitizeForPostgres(options.body))
+    : undefined;
 
   const firstUseBearer = isJwtLike(cfg.serviceKey) || cachedUseBearerForSecret === true;
   let res = await fetch(url, {

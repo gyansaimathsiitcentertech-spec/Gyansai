@@ -62,6 +62,13 @@ const cleanTitleFromFileName = (fileName: string): string => {
     .trim();
 };
 
+const sanitizePdfText = (raw: string): string => {
+  return String(raw || '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+};
+
 const groupItemsIntoLines = (
   items: any[],
   viewportHeight: number
@@ -69,8 +76,8 @@ const groupItemsIntoLines = (
   const buckets = new Map<number, { x: number; y: number; str: string }[]>();
   for (const item of items) {
     if (!item || typeof item.str !== 'string') continue;
-    const raw = item.str;
-    if (!raw.trim()) continue;
+    const raw = sanitizePdfText(item.str);
+    if (!raw) continue;
     const x = item.transform?.[4] ?? 0;
     const y = viewportHeight - (item.transform?.[5] ?? 0);
     const key = Math.round(y / 5) * 5;
@@ -155,7 +162,7 @@ const parseMetadataFromPage1 = (
   }
 
   return {
-    title: title || cleanTitleFromFileName(fileName) || 'Imported PDF Test',
+    title: sanitizePdfText(title || cleanTitleFromFileName(fileName) || 'Imported PDF Test'),
     examCategory,
     durationMinutes: durationMatch ? Number(durationMatch[1]) : 60,
     totalMarks: marksMatch ? Number(marksMatch[1]) : 100,
@@ -555,18 +562,19 @@ export const extractQuestionsFromPdf = async (
 
       const { dataUrl, width, height } = cropBandToDataUrl(canvas, band);
 
-      const topic =
+      const topic = sanitizePdfText(
         insideAnchor?.topic ||
-        `${sectionInfo.isNumerical ? 'Numerical' : 'Problem'} Q${qNum}`;
+        `${sectionInfo.isNumerical ? 'Numerical' : 'Problem'} Q${qNum}`
+      );
 
       extractedQuestions.push({
         id: `pdf-q-${pageNum}-${qNum}-${Math.random().toString(36).slice(2, 6)}`,
         questionNumber: qNum,
         pageNumber: pageNum,
-        sectionLabel: sectionInfo.label,
+        sectionLabel: sanitizePdfText(sectionInfo.label),
         topic,
         type: isNumerical ? 'numerical' : 'single_choice',
-        plainText: cardText.replace(/\bAnswer\b/gi, '').replace(/\s+/g, ' ').trim(),
+        plainText: sanitizePdfText(cardText.replace(/\bAnswer\b/gi, '')),
         imageUrl: dataUrl,
         correctAnswer: '',
         width,

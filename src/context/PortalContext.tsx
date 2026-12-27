@@ -75,6 +75,40 @@ import {
 import { loadFromIndexedDb, saveToIndexedDb, clearIndexedDb } from '../utils/localDb';
 import { getAutoFolderMeta, isSystemOrLegacyFolderId } from '../utils/examFolders';
 
+function stripControlChars(val: unknown): string {
+  if (val === undefined || val === null) return '';
+  return String(val).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+}
+
+function sanitizeQuestionRecord(q: Question): Question {
+  const cleanOpt = (opt: any) =>
+    opt && typeof opt === 'object'
+      ? {
+          ...opt,
+          ...(typeof opt.id === 'string' ? { id: stripControlChars(opt.id) } : {}),
+          ...(typeof opt.label === 'string' ? { label: stripControlChars(opt.label) } : {}),
+          ...(typeof opt.text === 'string' ? { text: stripControlChars(opt.text) } : {})
+        }
+      : opt;
+
+  return {
+    ...q,
+    ...(typeof q.code === 'string' ? { code: stripControlChars(q.code) } : {}),
+    ...(typeof q.subject === 'string' ? { subject: stripControlChars(q.subject) } : {}),
+    ...(typeof q.chapter === 'string' ? { chapter: stripControlChars(q.chapter) } : {}),
+    ...(typeof q.topic === 'string' ? { topic: stripControlChars(q.topic) } : {}),
+    ...(typeof q.questionText === 'string' ? { questionText: stripControlChars(q.questionText) } : {}),
+    ...(typeof q.formulaNote === 'string' ? { formulaNote: stripControlChars(q.formulaNote) } : {}),
+    ...(typeof q.explanation === 'string' ? { explanation: stripControlChars(q.explanation) } : {}),
+    ...(typeof q.correctAnswer === 'string' ? { correctAnswer: stripControlChars(q.correctAnswer) } : {}),
+    ...(typeof q.folderName === 'string' ? { folderName: stripControlChars(q.folderName) } : {}),
+    ...(typeof q.tag === 'string' ? { tag: stripControlChars(q.tag) } : {}),
+    ...(typeof q.difficulty === 'string' ? { difficulty: stripControlChars(q.difficulty) } : {}),
+    ...(typeof q.targetClass === 'string' ? { targetClass: stripControlChars(q.targetClass) } : {}),
+    ...(Array.isArray(q.options) ? { options: q.options.map(cleanOpt) } : {})
+  } as Question;
+}
+
 function mergeQuestionRecord(incoming: Question, existing?: Question): Question {
   const incomingImg =
     normalizeQuestionImageUrl(incoming.questionImageUrl) ||
@@ -111,14 +145,14 @@ function mergeQuestionRecord(incoming: Question, existing?: Question): Question 
   const rawText = (incoming.questionText !== undefined ? incoming.questionText : existing?.questionText) || '';
   const cleanedText = resolvedType === 'image' && isPlaceholderQuestionText(rawText) ? '' : rawText;
 
-  return {
+  return sanitizeQuestionRecord({
     ...candidate,
     chapter: incoming.chapter || existing?.chapter || incoming.topic || existing?.topic,
     marks: incoming.marks ?? incoming.marksPositive ?? existing?.marks ?? existing?.marksPositive ?? 4,
     negativeMarks: incoming.negativeMarks ?? incoming.marksNegative ?? existing?.negativeMarks ?? existing?.marksNegative ?? -1,
     questionType: resolvedType,
     questionText: cleanedText
-  };
+  });
 }
 
 function mergeQuestionArrays(primary?: Question[], secondary?: Question[]): Question[] | undefined {
@@ -887,10 +921,10 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       if (!fatalMessage) {
         for (const ex of examsRef.current) {
-          const resolvedQs = resolveExamQuestions(ex, questionsRef.current);
+          const resolvedQs = resolveExamQuestions(ex, questionsRef.current).map(sanitizeQuestionRecord);
           const enrichedExam: Exam = { ...ex, questions: resolvedQs };
           try {
-            const syncRes = await syncExamAndQuestionsToFirestore(enrichedExam, questionsRef.current);
+            const syncRes = await syncExamAndQuestionsToFirestore(enrichedExam, questionsRef.current.map(sanitizeQuestionRecord));
             applyUploadedImageUrls(syncRes.uploadedImageUrls);
           } catch (err) {
             const info = classifyFirestoreSyncError(err);
@@ -924,9 +958,9 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setIsCloudSyncing(true);
     try {
       await ensureIdbHydrated();
-      const resolvedQs = resolveExamQuestions(examObj, questionsRef.current);
+      const resolvedQs = resolveExamQuestions(examObj, questionsRef.current).map(sanitizeQuestionRecord);
       const enrichedExam: Exam = { ...examObj, questions: resolvedQs };
-      const result = await syncExamAndQuestionsToFirestore(enrichedExam, questionsRef.current);
+      const result = await syncExamAndQuestionsToFirestore(enrichedExam, questionsRef.current.map(sanitizeQuestionRecord));
       applyUploadedImageUrls(result.uploadedImageUrls);
       if (result.failedCount > 0) {
         showToast(
@@ -2132,7 +2166,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         ? Number(qData.marksNegative)
         : -1;
     const negMarks = !Number.isFinite(rawNeg) ? -1 : rawNeg === 0 ? 0 : rawNeg;
-    return {
+    return sanitizeQuestionRecord({
       ...qData,
       id: `q-${Date.now()}-${indexOffset}-${Math.random().toString(36).substring(2, 6)}`,
       chapter: qData.chapter || qData.topic,
@@ -2146,7 +2180,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       imageUrl: resolvedImg,
       ...(resolvedPath ? { questionImagePath: resolvedPath } : {}),
       createdAt: new Date().toISOString().split('T')[0]
-    };
+    });
   };
 
   const addQuestion = (qData: Omit<Question, 'id' | 'createdAt'>): Question => {
@@ -2186,7 +2220,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         imageUrl: resolvedImg,
         questionImagePath: resolvedPath
       });
-      return {
+      return sanitizeQuestionRecord({
         ...mergedRaw,
         chapter: mergedRaw.chapter || mergedRaw.topic,
         marks: mergedRaw.marks ?? mergedRaw.marksPositive ?? 4,
@@ -2195,7 +2229,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         questionImageUrl: resolvedImg,
         imageUrl: resolvedImg,
         questionImagePath: resolvedPath
-      };
+      });
     };
 
     const nextQuestions = questionsRef.current.map(q => (q.id === id ? applyQUpdate(q) : q));
@@ -2403,10 +2437,10 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (e.id.toLowerCase() !== examId.toLowerCase() && e.code.toLowerCase() !== examId.toLowerCase()) {
         return e;
       }
-      const existingQs: Question[] = Array.isArray(e.questions) ? [...e.questions] : [];
+      const existingQs: Question[] = Array.isArray(e.questions) ? e.questions.map(sanitizeQuestionRecord) : [];
       qsToAttach.forEach(q => {
         const bankMatch = questionsRef.current.find(bq => bq.id === q.id || (q.code && bq.code === q.code));
-        const enrichedQ = mergeQuestionRecord({ ...q, examId: e.id }, bankMatch);
+        const enrichedQ = sanitizeQuestionRecord(mergeQuestionRecord({ ...q, examId: e.id }, bankMatch));
         const existingQIdx = existingQs.findIndex(item => item.id === enrichedQ.id || (enrichedQ.code && item.code === enrichedQ.code));
         if (existingQIdx >= 0) {
           existingQs[existingQIdx] = enrichedQ;
@@ -2461,7 +2495,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         try {
           const res = await syncExamAndQuestionsToFirestore(
             syncedExam,
-            [...questionsRef.current, ...(syncedExam.questions || [])],
+            [...questionsRef.current, ...(syncedExam.questions || [])].map(sanitizeQuestionRecord),
             onProgress
           );
           applyUploadedImageUrls(res.uploadedImageUrls);

@@ -105,7 +105,9 @@ export function isVerifiedAdminSignedIn(): boolean {
 
 function clampString(val: unknown, max: number): string {
   if (val === undefined || val === null) return '';
-  return String(val).slice(0, max);
+  return String(val)
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+    .slice(0, max);
 }
 
 function safeInt(val: unknown, fallback: number, min: number, max: number): number {
