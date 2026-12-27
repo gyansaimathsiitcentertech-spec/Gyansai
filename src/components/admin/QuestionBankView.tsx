@@ -18,6 +18,7 @@ import {
   Layers
 } from 'lucide-react';
 import { Question } from '../../types';
+import { PdfImportModal } from './PdfImportModal';
 import {
   processQuestionImageUpload,
   processQuestionImagesBatch,
@@ -133,6 +134,10 @@ export const QuestionBankView: React.FC = () => {
   const [isCompressingBulk, setIsCompressingBulk] = useState(false);
   const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
 
+  // Real PDF Import Modal state
+  const [pdfImportModalOpen, setPdfImportModalOpen] = useState(false);
+  const [pendingPdfFile, setPendingPdfFile] = useState<File | null>(null);
+
   // Quick Assign Modal state
   const [quickAssignModalOpen, setQuickAssignModalOpen] = useState(false);
   const [quickAssignExamId, setQuickAssignExamId] = useState<string>('');
@@ -144,33 +149,9 @@ export const QuestionBankView: React.FC = () => {
   const handlePdfImport = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
-    // Simulate OCR question extraction
-    showToast(`Analyzing "${file.name}" with OCR pipeline...`);
-    setTimeout(() => {
-      addQuestion({
-        code: `IMP-${Date.now().toString().slice(-4)}`,
-        subject: 'Mathematics',
-        topic: 'Imported from ' + file.name,
-        type: 'single_choice',
-        difficulty: 'Moderate',
-        targetClass: classFilter !== 'All' && classFilter !== 'CET' ? (classFilter as any) : '11th',
-        questionText: `[Imported from ${file.name}] If f(x) is a continuous function satisfying f(x) + f(2 - x) = 4, then find ∫[0 to 2] f(x) dx.`,
-        tag: 'JEE',
-        year: '[2024]',
-        options: [
-          { id: 'opt-1', label: '(1)', text: '4' },
-          { id: 'opt-2', label: '(2)', text: '8' },
-          { id: 'opt-3', label: '(3)', text: '2' },
-          { id: 'opt-4', label: '(4)', text: '0' }
-        ],
-        correctAnswer: '(1)',
-        marksPositive: 4,
-        marksNegative: -1,
-        explanation: 'Using King\'s property, 2I = ∫[0 to 2] 4 dx = 8 => I = 4.'
-      });
-      showToast(`Successfully extracted and added questions from ${file.name}`);
-    }, 1000);
+    setPendingPdfFile(file);
+    setPdfImportModalOpen(true);
+    if (pdfInputRef.current) pdfInputRef.current.value = '';
   };
 
   const handleDelete = (q: Question) => {
@@ -213,13 +194,28 @@ export const QuestionBankView: React.FC = () => {
       return;
     }
     const nextQType: 'image' | 'text' = resolvedImg ? (editingQuestion.questionType || 'image') : 'text';
+    const isNum = editingQuestion.type === 'numerical';
+    const cleanAnswer = (editingQuestion.correctAnswer || '').trim();
+    const nextOptions = isNum
+      ? []
+      : editingQuestion.options && editingQuestion.options.length > 0
+      ? editingQuestion.options
+      : [
+          { id: 'opt-1', label: 'A', text: 'Option A' },
+          { id: 'opt-2', label: 'B', text: 'Option B' },
+          { id: 'opt-3', label: 'C', text: 'Option C' },
+          { id: 'opt-4', label: 'D', text: 'Option D' }
+        ];
     updateQuestion(editingQuestion.id, {
+      type: editingQuestion.type || 'single_choice',
       questionType: nextQType,
       questionText: trimmedText,
       subject: editingQuestion.subject,
       chapter: editingQuestion.chapter || editingQuestion.topic,
       topic: editingQuestion.topic,
       targetClass: editingQuestion.targetClass,
+      options: nextOptions,
+      correctAnswer: cleanAnswer,
       marks: editingQuestion.marksPositive,
       negativeMarks: editingQuestion.marksNegative,
       marksPositive: editingQuestion.marksPositive,
@@ -495,7 +491,7 @@ export const QuestionBankView: React.FC = () => {
             type="file"
             ref={pdfInputRef}
             onChange={handlePdfImport}
-            accept=".pdf,.txt,.docx,.csv"
+            accept=".pdf,application/pdf"
             className="hidden"
           />
 
@@ -933,6 +929,21 @@ export const QuestionBankView: React.FC = () => {
                       <Calendar className="w-3 h-3 text-amber-600" />
                       <span>{formatDateKeyLabel(dateKey)}</span>
                     </span>
+
+                    <button
+                      type="button"
+                      onClick={() => setEditingQuestion(q)}
+                      className={`px-2 py-0.5 font-mono text-[11px] font-bold rounded border cursor-pointer transition touch-manipulation ${
+                        q.correctAnswer && q.correctAnswer.trim()
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                          : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                      }`}
+                      title="Click to set or edit the correct answer"
+                    >
+                      {q.correctAnswer && q.correctAnswer.trim()
+                        ? `Ans: ${q.correctAnswer}`
+                        : 'Set Answer'}
+                    </button>
                   </div>
 
                   {/* Edit & Delete Icons */}
@@ -1500,6 +1511,98 @@ export const QuestionBankView: React.FC = () => {
                 </div>
               </div>
 
+              {/* Question Type & Correct Answer Editor */}
+              <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-800">
+                    Question Type &amp; Correct Answer
+                  </span>
+                  <div className="inline-flex rounded-md border border-slate-300 bg-white p-0.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditingQuestion({
+                          ...editingQuestion,
+                          type: 'single_choice',
+                          correctAnswer: /^[A-D]$/.test(editingQuestion.correctAnswer || '')
+                            ? editingQuestion.correctAnswer
+                            : ''
+                        })
+                      }
+                      className={`px-2.5 py-0.5 rounded text-[11px] font-bold cursor-pointer transition ${
+                        editingQuestion.type !== 'numerical'
+                          ? 'bg-[#002FA7] text-white'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      MCQ (A–D)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditingQuestion({
+                          ...editingQuestion,
+                          type: 'numerical',
+                          correctAnswer: /^-?\d/.test(editingQuestion.correctAnswer || '')
+                            ? editingQuestion.correctAnswer
+                            : ''
+                        })
+                      }
+                      className={`px-2.5 py-0.5 rounded text-[11px] font-bold cursor-pointer transition ${
+                        editingQuestion.type === 'numerical'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      Integer / Numerical
+                    </button>
+                  </div>
+                </div>
+
+                {editingQuestion.type === 'numerical' ? (
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={editingQuestion.correctAnswer || ''}
+                    onChange={e =>
+                      setEditingQuestion({ ...editingQuestion, correctAnswer: e.target.value })
+                    }
+                    placeholder="Enter correct integer / numerical answer (e.g. 1120)"
+                    className="w-full px-3 py-2 border border-slate-300 rounded bg-white font-mono font-bold text-base sm:text-xs text-slate-900 focus:outline-none focus:border-[#002FA7]"
+                  />
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(['A', 'B', 'C', 'D'] as const).map(opt => {
+                      const active = editingQuestion.correctAnswer === opt;
+                      return (
+                        <button
+                          key={opt}
+                          type="button"
+                          onClick={() =>
+                            setEditingQuestion({
+                              ...editingQuestion,
+                              correctAnswer: active ? '' : opt
+                            })
+                          }
+                          className={`w-10 h-8 rounded-md font-mono font-bold text-xs border cursor-pointer transition ${
+                            active
+                              ? 'bg-emerald-600 text-white border-emerald-600'
+                              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                          }`}
+                        >
+                          {opt}
+                        </button>
+                      );
+                    })}
+                    <span className="text-[11px] text-slate-500">
+                      {editingQuestion.correctAnswer
+                        ? `Selected: ${editingQuestion.correctAnswer}`
+                        : 'Click an option to set the correct answer'}
+                    </span>
+                  </div>
+                )}
+              </div>
+
               <div className="pt-2 flex justify-end space-x-2">
                 <button
                   type="button"
@@ -1568,6 +1671,16 @@ export const QuestionBankView: React.FC = () => {
           </div>
         </div>
       )}
+
+      <PdfImportModal
+        isOpen={pdfImportModalOpen}
+        onClose={() => {
+          setPdfImportModalOpen(false);
+          setPendingPdfFile(null);
+        }}
+        defaultTargetClass={classFilter !== 'All' && classFilter !== 'CET' ? classFilter : '11th'}
+        initialFile={pendingPdfFile}
+      />
     </div>
   );
 };
