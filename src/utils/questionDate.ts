@@ -92,6 +92,66 @@ export const matchesQuestionDateFilter = (
   return qDateKey === dateFilter;
 };
 
+export const getQuestionSequenceNumber = (q: Pick<Question, 'code' | 'topic' | 'questionText' | 'id'>): number | null => {
+  const code = (q.code || '').trim();
+  const codeMatch = code.match(/(?:^|[-_\s])Q(\d{1,3})(?:[-_\s]|$)/i);
+  if (codeMatch) {
+    const n = Number(codeMatch[1]);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+
+  const topic = (q.topic || '').trim();
+  const topicMatch = topic.match(/\bQ(\d{1,3})\b/i);
+  if (topicMatch) {
+    const n = Number(topicMatch[1]);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+
+  const text = (q.questionText || '').trim();
+  const textMatch = text.match(/^0?(\d{1,3})\s+[A-Za-z]/);
+  if (textMatch) {
+    const n = Number(textMatch[1]);
+    if (Number.isFinite(n) && n > 0 && n <= 300) return n;
+  }
+
+  return null;
+};
+
+const getQuestionBatchInfo = (q: Pick<Question, 'id'>): { tsBucket: number; batchIdx: number } => {
+  const idMatch = (q.id || '').match(/^q-(\d{13})-(\d+)-/);
+  if (idMatch) {
+    const ts = Number(idMatch[1]);
+    const idx = Number(idMatch[2]);
+    // Group questions created within the same 5-second upload burst into one batch
+    return {
+      tsBucket: Number.isFinite(ts) ? Math.floor(ts / 5000) : 0,
+      batchIdx: Number.isFinite(idx) ? idx : 0
+    };
+  }
+  return { tsBucket: 0, batchIdx: 0 };
+};
+
+export const sortQuestionsBySequenceIfNumbered = (questions: Question[]): Question[] => {
+  if (questions.length < 2) return questions;
+  const nums = questions.map(q => getQuestionSequenceNumber(q));
+  const numberedCount = nums.filter(n => n !== null).length;
+  // Only reorder when the clear majority carry explicit question numbers (e.g. Q01..Q25)
+  if (numberedCount < Math.max(2, Math.ceil(questions.length * 0.75))) {
+    return questions;
+  }
+  return [...questions]
+    .map((q, originalIdx) => ({ q, num: nums[originalIdx], originalIdx }))
+    .sort((a, b) => {
+      if (a.num !== null && b.num !== null && a.num !== b.num) {
+        return a.num - b.num;
+      }
+      if (a.num !== null && b.num === null) return -1;
+      if (a.num === null && b.num !== null) return 1;
+      return a.originalIdx - b.originalIdx;
+    })
+    .map(entry => entry.q);
+};
+
 export const sortQuestionsNewestFirst = (questions: Question[]): Question[] => {
   return [...questions].sort((a, b) => {
     const ka = getQuestionDateKey(a);
@@ -101,6 +161,19 @@ export const sortQuestionsNewestFirst = (questions: Question[]): Question[] => {
       if (kb === 'unknown') return -1;
       return kb.localeCompare(ka);
     }
-    return (b.id || '').localeCompare(a.id || '');
+    const ba = getQuestionBatchInfo(a);
+    const bb = getQuestionBatchInfo(b);
+    if (ba.tsBucket !== bb.tsBucket) {
+      return bb.tsBucket - ba.tsBucket;
+    }
+    const na = getQuestionSequenceNumber(a);
+    const nb = getQuestionSequenceNumber(b);
+    if (na !== null && nb !== null && na !== nb) {
+      return na - nb;
+    }
+    if (ba.batchIdx !== bb.batchIdx) {
+      return ba.batchIdx - bb.batchIdx;
+    }
+    return (a.code || a.id || '').localeCompare(b.code || b.id || '', undefined, { numeric: true });
   });
 };

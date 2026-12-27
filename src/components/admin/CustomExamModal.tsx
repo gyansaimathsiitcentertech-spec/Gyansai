@@ -27,6 +27,7 @@ import {
   formatDateKeyLabel,
   getUploadDateSummary,
   matchesQuestionDateFilter,
+  sortQuestionsBySequenceIfNumbered,
   sortQuestionsNewestFirst
 } from '../../utils/questionDate';
 
@@ -347,17 +348,19 @@ export const CustomExamModal: React.FC<CustomExamModalProps> = ({
       .toUpperCase()
       .replace(/\s+/g, '-');
 
-    const selectedQuestionObjects = questions
-      .filter(q => selectedQuestionIds.includes(q.id))
-      .map(q => {
-        const imgSrc = getQuestionImageSrc(q);
-        return {
-          ...q,
-          questionType: resolveQuestionType(q),
-          questionImageUrl: imgSrc || undefined,
-          imageUrl: imgSrc || undefined
-        };
-      });
+    const selectedQuestionObjects = sortQuestionsBySequenceIfNumbered(
+      questions
+        .filter(q => selectedQuestionIds.includes(q.id))
+        .map(q => {
+          const imgSrc = getQuestionImageSrc(q);
+          return {
+            ...q,
+            questionType: resolveQuestionType(q),
+            questionImageUrl: imgSrc || undefined,
+            imageUrl: imgSrc || undefined
+          };
+        })
+    );
 
     const totalMarksValue =
       selectedQuestionObjects.length > 0
@@ -397,7 +400,7 @@ export const CustomExamModal: React.FC<CustomExamModalProps> = ({
           id: 'sec-' + Date.now(),
           name: `${subject} Section`,
           subject,
-          questionIds: selectedQuestionIds,
+          questionIds: selectedQuestionObjects.map(q => q.id),
           instructions: `+${rawPos} for correct answer, ${negStored} for wrong response.`
         }
       ],

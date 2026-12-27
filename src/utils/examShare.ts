@@ -1,5 +1,6 @@
 import { Exam, ExamSection, Question } from '../types';
 import { getQuestionImageSrc, normalizeQuestionImageUrl, resolveQuestionType } from './imageCompress';
+import { sortQuestionsBySequenceIfNumbered } from './questionDate';
 
 export interface CompactExamPayload {
   id: string;
@@ -114,7 +115,7 @@ export function resolveExamQuestions(exam: Exam, allQuestions: Question[]): Ques
   });
 
   if (byId.size > 0) {
-    return Array.from(byId.values());
+    return sortQuestionsBySequenceIfNumbered(Array.from(byId.values()));
   }
 
   // Only if no explicit questions/section IDs exist yet, include questions uploaded directly to this exam's folder
@@ -126,7 +127,7 @@ export function resolveExamQuestions(exam: Exam, allQuestions: Question[]): Ques
     folderMatches.forEach(attachNormalized);
   }
 
-  return Array.from(byId.values());
+  return sortQuestionsBySequenceIfNumbered(Array.from(byId.values()));
 }
 
 /**

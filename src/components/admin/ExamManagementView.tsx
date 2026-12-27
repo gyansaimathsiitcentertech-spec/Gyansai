@@ -39,6 +39,7 @@ import {
   formatDateKeyLabel,
   getUploadDateSummary,
   matchesQuestionDateFilter,
+  sortQuestionsBySequenceIfNumbered,
   sortQuestionsNewestFirst
 } from '../../utils/questionDate';
 import { Exam, ExamFolder, ExamSection, Question } from '../../types';
@@ -908,22 +909,24 @@ export const ExamManagementView: React.FC = () => {
   const handleSaveQuestionsToExam = () => {
     if (!managingQuestionsExam) return;
     // Map in exact order and pull latest question object (preserving questionType & questionImageUrl)
-    const chosenQuestions = selectedQuestionIdsForModal.map(id => {
-      const bankQ = questions.find(q => q.id === id || q.code === id);
-      const examQ = managingQuestionsExam.questions?.find(q => q.id === id || q.code === id);
-      const base = bankQ || examQ;
-      if (!base) return null;
-      const mergedImg = getQuestionImageSrc(bankQ) || getQuestionImageSrc(examQ) || undefined;
-      return {
-        ...(examQ || {}),
-        ...(bankQ || {}),
-        examId: managingQuestionsExam.id,
-        questionType: resolveQuestionType(bankQ || examQ),
-        questionImageUrl: mergedImg,
-        imageUrl: mergedImg,
-        questionImagePath: bankQ?.questionImagePath || examQ?.questionImagePath
-      } as Question;
-    }).filter(Boolean) as Question[];
+    const chosenQuestions = sortQuestionsBySequenceIfNumbered(
+      selectedQuestionIdsForModal.map(id => {
+        const bankQ = questions.find(q => q.id === id || q.code === id);
+        const examQ = managingQuestionsExam.questions?.find(q => q.id === id || q.code === id);
+        const base = bankQ || examQ;
+        if (!base) return null;
+        const mergedImg = getQuestionImageSrc(bankQ) || getQuestionImageSrc(examQ) || undefined;
+        return {
+          ...(examQ || {}),
+          ...(bankQ || {}),
+          examId: managingQuestionsExam.id,
+          questionType: resolveQuestionType(bankQ || examQ),
+          questionImageUrl: mergedImg,
+          imageUrl: mergedImg,
+          questionImagePath: bankQ?.questionImagePath || examQ?.questionImagePath
+        } as Question;
+      }).filter(Boolean) as Question[]
+    );
 
     const posMarks = managingQuestionsExam.positiveMarks || 4;
     const negMarks = managingQuestionsExam.negativeMarks !== undefined ? managingQuestionsExam.negativeMarks : -1;

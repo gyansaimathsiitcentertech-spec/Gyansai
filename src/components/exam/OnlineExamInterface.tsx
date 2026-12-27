@@ -1333,25 +1333,35 @@ export const OnlineExamInterface: React.FC = () => {
                       </span>
                     </div>
 
-                    {getMeaningfulQuestionText(q) && (
-                      <div className="text-slate-900 font-medium text-xs leading-relaxed">
-                        <MathText text={getMeaningfulQuestionText(q)} />
-                      </div>
-                    )}
+                    {(() => {
+                      const imgSrc = getQuestionImageSrc(q);
+                      const isImageOnly = resolveQuestionType(q) === 'image' && Boolean(imgSrc);
+                      const textToShow = isImageOnly ? '' : getMeaningfulQuestionText(q);
+                      const shouldShowImage = resolveQuestionType(q) === 'image' || Boolean(imgSrc) || (!textToShow && !q.formulaNote);
+                      return (
+                        <>
+                          {textToShow && (
+                            <div className="text-slate-900 font-medium text-xs leading-relaxed">
+                              <MathText text={textToShow} />
+                            </div>
+                          )}
 
-                    {(resolveQuestionType(q) === 'image' || Boolean(getQuestionImageSrc(q)) || (!getMeaningfulQuestionText(q) && !q.formulaNote)) && (
-                      <ExamQuestionImage
-                        key={`review-img-${q.id}`}
-                        src={getQuestionImageSrc(q)}
-                        alt={`Question ${questionNumber} original image`}
-                        questionId={q.id}
-                        questionCode={q.code}
-                        examId={exam?.id}
-                        imagePath={q.questionImagePath}
-                        onZoom={srcUrl => setEnlargedImageUrl(srcUrl)}
-                        compact
-                      />
-                    )}
+                          {shouldShowImage && (
+                            <ExamQuestionImage
+                              key={`review-img-${q.id}`}
+                              src={imgSrc}
+                              alt={`Question ${questionNumber} original image`}
+                              questionId={q.id}
+                              questionCode={q.code}
+                              examId={exam?.id}
+                              imagePath={q.questionImagePath}
+                              onZoom={srcUrl => setEnlargedImageUrl(srcUrl)}
+                              compact
+                            />
+                          )}
+                        </>
+                      );
+                    })()}
 
                     {q.formulaNote && (
                       <div className="p-2 bg-amber-50/70 border border-amber-200 rounded text-[11px] text-amber-900 font-mono">
@@ -1748,7 +1758,8 @@ export const OnlineExamInterface: React.FC = () => {
                 {(() => {
                   const qType = resolveQuestionType(currentQuestion);
                   const imgSrc = getQuestionImageSrc(currentQuestion);
-                  const meaningfulText = getMeaningfulQuestionText(currentQuestion);
+                  const isImageOnly = qType === 'image' && Boolean(imgSrc);
+                  const meaningfulText = isImageOnly ? '' : getMeaningfulQuestionText(currentQuestion);
                   const shouldRenderImage = qType === 'image' || Boolean(imgSrc) || (!meaningfulText && !currentQuestion.formulaNote);
 
                   return (

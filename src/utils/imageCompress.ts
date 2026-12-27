@@ -90,10 +90,13 @@ export function resolveQuestionType(q?: Partial<Question> | null): 'image' | 'te
 
 export function getMeaningfulQuestionText(q?: Partial<Question> | null): string {
   if (!q) return '';
+  const imgSrc = getQuestionImageSrc(q);
+  if (imgSrc && q.questionType === 'image') {
+    return '';
+  }
   const trimmed = (q.questionText || '').trim();
   if (!trimmed) return '';
-  const imgSrc = getQuestionImageSrc(q);
-  if ((q.questionType === 'image' || Boolean(imgSrc)) && isPlaceholderQuestionText(trimmed)) {
+  if (Boolean(imgSrc) && isPlaceholderQuestionText(trimmed)) {
     return '';
   }
   return trimmed;

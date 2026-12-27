@@ -296,7 +296,7 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
             folderName: finalFolderName,
             tag: cleanTag,
             year: `[${new Date().getFullYear()}]`,
-            questionText: it.plainText || '',
+            questionText: '',
             questionImageUrl: it.imageUrl,
             imageUrl: it.imageUrl,
             options: isNum

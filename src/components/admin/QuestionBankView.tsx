@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { Question } from '../../types';
 import { PdfImportModal } from './PdfImportModal';
+import { sortQuestionsNewestFirst } from '../../utils/questionDate';
 import {
   processQuestionImageUpload,
   processQuestionImagesBatch,
@@ -391,7 +392,7 @@ export const QuestionBankView: React.FC = () => {
       });
   }
 
-  const filteredQuestions = questions.filter(q => {
+  const filteredQuestions = sortQuestionsNewestFirst(questions.filter(q => {
     const matchSubject = subjectFilter === 'All' || q.subject === subjectFilter;
     const matchDiff = diffFilter === 'All' || q.difficulty === diffFilter;
     const matchFolder = folderFilter === 'All folders' ||
@@ -422,7 +423,7 @@ export const QuestionBankView: React.FC = () => {
       q.code.toLowerCase().includes(searchText.toLowerCase()) ||
       (q.folderName && q.folderName.toLowerCase().includes(searchText.toLowerCase()));
     return matchSubject && matchDiff && matchFolder && matchClass && matchDate && matchText;
-  });
+  }));
 
   const groupedByDate = useMemo(() => {
     const groups = new Map<string, Question[]>();

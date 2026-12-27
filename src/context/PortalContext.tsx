@@ -74,6 +74,7 @@ import {
 } from '../utils/imageCompress';
 import { loadFromIndexedDb, saveToIndexedDb, clearIndexedDb } from '../utils/localDb';
 import { getAutoFolderMeta, isSystemOrLegacyFolderId } from '../utils/examFolders';
+import { sortQuestionsBySequenceIfNumbered } from '../utils/questionDate';
 
 function stripControlChars(val: unknown): string {
   if (val === undefined || val === null) return '';
@@ -2449,10 +2450,11 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       });
 
+      const orderedQs = sortQuestionsBySequenceIfNumbered(existingQs);
       const existingSecIds = (e.sections && e.sections.length > 0)
         ? e.sections.flatMap(s => s.questionIds || [])
         : [];
-      const mergedIds = Array.from(new Set([...existingSecIds, ...existingQs.map(item => item.id)]));
+      const mergedIds = Array.from(new Set([...orderedQs.map(item => item.id), ...existingSecIds]));
 
       const posMarks = e.positiveMarks || 4;
       const rawNeg = e.negativeMarks !== undefined ? Number(e.negativeMarks) : -1;
@@ -2460,7 +2462,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       updatedTargetExam = {
         ...e,
-        questions: existingQs,
+        questions: orderedQs,
         sections: [
           {
             id: (e.sections && e.sections[0]?.id) || 'sec-1',
