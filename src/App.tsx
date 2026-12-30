@@ -211,11 +211,17 @@ const PortalMainContent: React.FC = () => {
     activeStudentTab,
     isAdminAuthenticated,
     firebaseAdminEmail,
+    cloudSessionMeta,
+    loginAdmin,
+    claimCloudPasscode,
     signInAdminWithGoogle,
     showToast
   } = usePortal();
 
   const [linkingTopBanner, setLinkingTopBanner] = useState(false);
+  const [showBannerPasscode, setShowBannerPasscode] = useState(false);
+  const [bannerPasscode, setBannerPasscode] = useState('');
+  const [submittingBannerPasscode, setSubmittingBannerPasscode] = useState(false);
   const [portalLock, setPortalLock] = useState<PortalLockState>(() => readLocalPortalLockState());
   const [websiteLockModalOpen, setWebsiteLockModalOpen] = useState(false);
   const footerTapRef = useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
@@ -294,11 +300,43 @@ const PortalMainContent: React.FC = () => {
     setLinkingTopBanner(true);
     try {
       const res = await signInAdminWithGoogle();
-      if (!res.success && res.error) {
-        showToast(res.error, 'error');
+      if (!res.success) {
+        if (res.popupUnavailable) {
+          setShowBannerPasscode(true);
+        }
+        if (res.error) {
+          showToast(res.error, 'error');
+        }
       }
     } finally {
       setLinkingTopBanner(false);
+    }
+  };
+
+  const handleBannerPasscodeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = bannerPasscode.trim();
+    if (!trimmed) {
+      showToast('Please enter your Cloud Sync Passcode or Admin Password.', 'error');
+      return;
+    }
+    if (cloudSessionMeta?.needsPasswordClaim && trimmed.length < 6) {
+      showToast('New Cloud Sync Passcode must be at least 6 characters.', 'error');
+      return;
+    }
+    setSubmittingBannerPasscode(true);
+    try {
+      const res = cloudSessionMeta?.needsPasswordClaim
+        ? await claimCloudPasscode(trimmed)
+        : await loginAdmin(trimmed);
+      if (res.success) {
+        setBannerPasscode('');
+        setShowBannerPasscode(false);
+      } else if (res.error) {
+        showToast(res.error, 'error');
+      }
+    } finally {
+      setSubmittingBannerPasscode(false);
     }
   };
 
@@ -444,14 +482,49 @@ const PortalMainContent: React.FC = () => {
                   <strong className="font-mono font-semibold">{ADMIN_EMAIL}</strong> once to permanently connect this device to the cloud.
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={handleOneTimeDeviceLink}
-                disabled={linkingTopBanner}
-                className="px-4 py-1.5 bg-[#002FA7] hover:bg-blue-800 text-white text-xs font-semibold rounded-lg transition cursor-pointer whitespace-nowrap disabled:opacity-60"
-              >
-                {linkingTopBanner ? 'Linking This Device...' : 'Link This Device (One-Time)'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleOneTimeDeviceLink}
+                  disabled={linkingTopBanner}
+                  className="px-4 py-1.5 bg-[#002FA7] hover:bg-blue-800 text-white text-xs font-semibold rounded-lg transition cursor-pointer whitespace-nowrap disabled:opacity-60"
+                >
+                  {linkingTopBanner ? 'Linking This Device...' : 'Link This Device (One-Time)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowBannerPasscode(prev => !prev)}
+                  className="px-3.5 py-1.5 bg-white hover:bg-amber-100/70 border border-amber-300 text-amber-950 text-xs font-semibold rounded-lg transition cursor-pointer whitespace-nowrap"
+                >
+                  {showBannerPasscode ? 'Hide Passcode' : 'Use Cloud Passcode'}
+                </button>
+              </div>
+              {showBannerPasscode && (
+                <form
+                  onSubmit={handleBannerPasscodeSubmit}
+                  className="w-full max-w-md flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1"
+                >
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    placeholder={
+                      cloudSessionMeta?.needsPasswordClaim
+                        ? 'Create Cloud Sync Passcode (min 6 chars)'
+                        : 'Enter Cloud Sync Passcode / Admin Password'
+                    }
+                    value={bannerPasscode}
+                    onChange={e => setBannerPasscode(e.target.value)}
+                    className="flex-1 px-3 py-1.5 bg-white border border-amber-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-[#002FA7]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={submittingBannerPasscode}
+                    className="px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg transition cursor-pointer whitespace-nowrap disabled:opacity-60"
+                  >
+                    {submittingBannerPasscode ? 'Connecting...' : 'Connect Sync'}
+                  </button>
+                </form>
+              )}
             </div>
           </div>
         )}

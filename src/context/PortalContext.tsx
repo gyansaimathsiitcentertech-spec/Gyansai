@@ -197,7 +197,7 @@ interface PortalContextType {
     password: string,
     emailOrUsername?: string
   ) => Promise<{ success: boolean; error?: string; cloudConnected?: boolean; needsSetup?: boolean }>;
-  signInAdminWithGoogle: () => Promise<{ success: boolean; error?: string }>;
+  signInAdminWithGoogle: () => Promise<{ success: boolean; error?: string; popupUnavailable?: boolean }>;
   generateDeviceSyncLink: (ttlHours?: number) => Promise<{ success: boolean; url?: string; expiresAt?: string; error?: string }>;
   claimCloudPasscode: (password: string) => Promise<{ success: boolean; error?: string }>;
   revokeOtherDevices: () => Promise<{ success: boolean; error?: string }>;
@@ -3113,7 +3113,26 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
   };
 
-  const signInAdminWithGoogle = async (): Promise<{ success: boolean; error?: string }> => {
+  const signInAdminWithGoogle = async (): Promise<{
+    success: boolean;
+    error?: string;
+    popupUnavailable?: boolean;
+  }> => {
+    const popupUnavailableMsg =
+      'Google Sign-In popups are unavailable in this browser/preview window. Use your Cloud Sync Passcode below (or open the live site in a regular browser tab) to connect.';
+
+    if (typeof window === 'undefined' || typeof window.open !== 'function') {
+      const alreadyLinked = await restoreExistingDeviceCloudLink().catch(() => false);
+      if (alreadyLinked) {
+        return { success: true };
+      }
+      return {
+        success: false,
+        popupUnavailable: true,
+        error: popupUnavailableMsg
+      };
+    }
+
     try {
       const result = await signInWithPopup(auth, googleProvider);
       const email = (result.user.email || '').toLowerCase();
@@ -3132,7 +3151,19 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return { success: true };
     } catch (err: any) {
       const code = String(err?.code || '');
+      const rawMsg = String(err?.message || '');
       const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+      if (/window\.open\s+is\s+not\s+a\s+function/i.test(rawMsg) || /open.*not a function/i.test(rawMsg)) {
+        const alreadyLinked = await restoreExistingDeviceCloudLink().catch(() => false);
+        if (alreadyLinked) {
+          return { success: true };
+        }
+        return {
+          success: false,
+          popupUnavailable: true,
+          error: popupUnavailableMsg
+        };
+      }
       if (code === 'auth/unauthorized-domain') {
         return {
           success: false,
@@ -3142,7 +3173,8 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (code === 'auth/popup-blocked') {
         return {
           success: false,
-          error: 'Google Sign-In popup was blocked by your browser. Please allow popups for this site and try again.'
+          popupUnavailable: true,
+          error: 'Google Sign-In popup was blocked by your browser. Allow popups or use your Cloud Sync Passcode instead.'
         };
       }
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
@@ -3159,7 +3191,7 @@ export const PortalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       return {
         success: false,
-        error: err?.message || 'Google Sign-In was cancelled or failed.'
+        error: rawMsg || 'Google Sign-In was cancelled or failed.'
       };
     }
   };
