@@ -30,6 +30,7 @@ import {
   sortQuestionsBySequenceIfNumbered,
   sortQuestionsNewestFirst
 } from '../../utils/questionDate';
+import { QuestionPickerPagination } from './QuestionPickerPagination';
 
 interface CustomExamModalProps {
   isOpen: boolean;
@@ -128,6 +129,8 @@ export const CustomExamModal: React.FC<CustomExamModalProps> = ({
   const [questionDateFilter, setQuestionDateFilter] = useState('all');
   const [questionDateFrom, setQuestionDateFrom] = useState('');
   const [questionDateTo, setQuestionDateTo] = useState('');
+  const [questionPage, setQuestionPage] = useState(1);
+  const [questionPageSize, setQuestionPageSize] = useState(20);
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
 
@@ -213,6 +216,17 @@ export const CustomExamModal: React.FC<CustomExamModalProps> = ({
     });
     return sortQuestionsNewestFirst(matched);
   }, [questions, questionSearch, questionDateFilter, questionDateFrom, questionDateTo]);
+
+  useEffect(() => {
+    setQuestionPage(1);
+  }, [questionSearch, questionDateFilter, questionDateFrom, questionDateTo, questionPageSize]);
+
+  const questionTotalPages = Math.max(1, Math.ceil(filteredQuestions.length / questionPageSize));
+  const safeQuestionPage = Math.min(questionPage, questionTotalPages);
+  const paginatedQuestions = useMemo(() => {
+    const start = (safeQuestionPage - 1) * questionPageSize;
+    return filteredQuestions.slice(start, start + questionPageSize);
+  }, [filteredQuestions, safeQuestionPage, questionPageSize]);
 
   const filteredQIds = filteredQuestions.map(q => q.id);
   const allFilteredQSelected =
@@ -1028,65 +1042,66 @@ export const CustomExamModal: React.FC<CustomExamModalProps> = ({
                   No questions match this date or search filter.
                 </div>
               ) : (
-                <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
-                  {(questionDateFilter === 'all' && !questionSearch.trim()
-                    ? filteredQuestions.slice(0, 120)
-                    : filteredQuestions
-                  ).map(q => {
-                    const checked = selectedQuestionIds.includes(q.id);
-                    const meaningful = getMeaningfulQuestionText(q);
-                    const dateLabel = formatDateKeyLabel(getQuestionDateKey(q));
-                    return (
-                      <button
-                        key={q.id}
-                        type="button"
-                        onClick={() => handleToggleQuestion(q.id)}
-                        className={`w-full text-left p-3 rounded-lg border flex items-start gap-3 cursor-pointer transition touch-manipulation ${
-                          checked
-                            ? 'bg-blue-50/70 border-[#002FA7]/40'
-                            : 'bg-white border-slate-200 hover:bg-slate-50'
-                        }`}
-                      >
-                        <div
-                          className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 mt-0.5 ${
+                <div className="space-y-2">
+                  <div className="space-y-2 max-h-[340px] overflow-y-auto overscroll-contain pr-1.5 border border-slate-200 rounded-lg p-2 bg-slate-50/40">
+                    {paginatedQuestions.map(q => {
+                      const checked = selectedQuestionIds.includes(q.id);
+                      const meaningful = getMeaningfulQuestionText(q);
+                      const dateLabel = formatDateKeyLabel(getQuestionDateKey(q));
+                      return (
+                        <button
+                          key={q.id}
+                          type="button"
+                          onClick={() => handleToggleQuestion(q.id)}
+                          className={`w-full text-left p-3 rounded-lg border flex items-start gap-3 cursor-pointer transition touch-manipulation ${
                             checked
-                              ? 'bg-[#002FA7] border-[#002FA7] text-white'
-                              : 'border-slate-300 bg-white'
+                              ? 'bg-blue-50/70 border-[#002FA7]/40'
+                              : 'bg-white border-slate-200 hover:bg-slate-50'
                           }`}
                         >
-                          {checked && <Check className="w-3 h-3 stroke-[3]" />}
-                        </div>
-                        <div className="min-w-0 flex-1 space-y-0.5">
-                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                            <span className="font-mono font-bold text-[#002FA7]">{q.code}</span>
-                            <span className="text-slate-300">·</span>
-                            <span className="text-slate-600 font-medium">{q.subject}</span>
-                            {q.topic && (
-                              <>
-                                <span className="text-slate-300">·</span>
-                                <span className="text-slate-500 truncate">{q.topic}</span>
-                              </>
-                            )}
-                            <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-mono text-[10px] inline-flex items-center gap-0.5">
-                              <Calendar className="w-2.5 h-2.5 text-amber-600" />
-                              {dateLabel}
-                            </span>
+                          <div
+                            className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 mt-0.5 ${
+                              checked
+                                ? 'bg-[#002FA7] border-[#002FA7] text-white'
+                                : 'border-slate-300 bg-white'
+                            }`}
+                          >
+                            {checked && <Check className="w-3 h-3 stroke-[3]" />}
                           </div>
-                          <div className="text-xs text-slate-800 line-clamp-2">
-                            {meaningful || 'Image Question'}
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                              <span className="font-mono font-bold text-[#002FA7]">{q.code}</span>
+                              <span className="text-slate-300">·</span>
+                              <span className="text-slate-600 font-medium">{q.subject}</span>
+                              {q.topic && (
+                                <>
+                                  <span className="text-slate-300">·</span>
+                                  <span className="text-slate-500 truncate">{q.topic}</span>
+                                </>
+                              )}
+                              <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-mono text-[10px] inline-flex items-center gap-0.5">
+                                <Calendar className="w-2.5 h-2.5 text-amber-600" />
+                                {dateLabel}
+                              </span>
+                            </div>
+                            <div className="text-xs text-slate-800 line-clamp-2">
+                              {meaningful || 'Image Question'}
+                            </div>
                           </div>
-                        </div>
-                        <span className="text-[11px] font-mono font-bold text-emerald-700 shrink-0">
-                          +{parsedPos}
-                        </span>
-                      </button>
-                    );
-                  })}
-                  {questionDateFilter === 'all' && !questionSearch.trim() && filteredQuestions.length > 120 && (
-                    <div className="text-center text-[11px] text-slate-500 py-2">
-                      Showing latest 120 of {filteredQuestions.length} questions — pick a date above to view all from that day.
-                    </div>
-                  )}
+                          <span className="text-[11px] font-mono font-bold text-emerald-700 shrink-0">
+                            +{parsedPos}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <QuestionPickerPagination
+                    totalItems={filteredQuestions.length}
+                    currentPage={safeQuestionPage}
+                    pageSize={questionPageSize}
+                    onPageChange={setQuestionPage}
+                    onPageSizeChange={setQuestionPageSize}
+                  />
                 </div>
               )}
             </div>

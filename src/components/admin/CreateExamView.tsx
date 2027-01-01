@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { usePortal } from '../../context/PortalContext';
 import {
   PlusCircle,
@@ -24,8 +24,10 @@ import {
   formatDateKeyLabel,
   getUploadDateSummary,
   matchesQuestionDateFilter,
+  sortQuestionsBySequenceIfNumbered,
   sortQuestionsNewestFirst
 } from '../../utils/questionDate';
+import { QuestionPickerPagination } from './QuestionPickerPagination';
 import { ExamSection } from '../../types';
 import {
   getQuestionImageSrc,
@@ -120,6 +122,8 @@ export const CreateExamView: React.FC = () => {
   const [dateFilter, setDateFilter] = useState('all');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
+  const [pickerPage, setPickerPage] = useState(1);
+  const [pickerPageSize, setPickerPageSize] = useState(20);
 
   const realCustomFolders = useMemo(() => getRealCustomFolders(folders), [folders]);
 
@@ -216,13 +220,30 @@ export const CreateExamView: React.FC = () => {
     return sortQuestionsNewestFirst(matched);
   }, [questions, subjectFilter, questionSearch, classFilter, dateFilter, dateFrom, dateTo]);
 
+  useEffect(() => {
+    setPickerPage(1);
+  }, [subjectFilter, questionSearch, classFilter, dateFilter, dateFrom, dateTo, pickerPageSize]);
+
+  const pickerTotalPages = Math.max(1, Math.ceil(filteredQuestions.length / pickerPageSize));
+  const safePickerPage = Math.min(pickerPage, pickerTotalPages);
+  const paginatedQuestions = useMemo(() => {
+    const start = (safePickerPage - 1) * pickerPageSize;
+    return filteredQuestions.slice(start, start + pickerPageSize);
+  }, [filteredQuestions, safePickerPage, pickerPageSize]);
+
+  const allFilteredSelected =
+    filteredQuestions.length > 0 &&
+    filteredQuestions.every(q => selectedQuestionIds.includes(q.id));
+
   const handleSelectAllFiltered = () => {
     const filteredIds = filteredQuestions.map(q => q.id);
-    const allAlreadySelected = filteredIds.every(id => selectedQuestionIds.includes(id));
-    if (allAlreadySelected) {
+    if (filteredIds.length === 0) return;
+    if (allFilteredSelected) {
       setSelectedQuestionIds(prev => prev.filter(id => !filteredIds.includes(id)));
+      showToast(`Unselected ${filteredIds.length} filtered question${filteredIds.length === 1 ? '' : 's'}.`);
     } else {
       setSelectedQuestionIds(prev => Array.from(new Set([...prev, ...filteredIds])));
+      showToast(`Selected all ${filteredIds.length} matching question${filteredIds.length === 1 ? '' : 's'}!`);
     }
   };
 
@@ -260,27 +281,29 @@ export const CreateExamView: React.FC = () => {
       return;
     }
 
+    const selectedQuestionObjects = sortQuestionsBySequenceIfNumbered(
+      questions
+        .filter(q => selectedQuestionIds.includes(q.id))
+        .map(q => {
+          const imgSrc = getQuestionImageSrc(q);
+          return {
+            ...q,
+            questionType: resolveQuestionType(q),
+            questionImageUrl: imgSrc || undefined,
+            imageUrl: imgSrc || undefined
+          };
+        })
+    );
+
     const sections: ExamSection[] = [
       {
         id: 'sec-1',
         name: 'Mathematics Section',
         subject: 'Mathematics',
-        questionIds: selectedQuestionIds,
+        questionIds: selectedQuestionObjects.map(q => q.id),
         instructions: `+${positiveMarks} for correct answer, ${negativeMarks} for wrong response.`
       }
     ];
-
-    const selectedQuestionObjects = questions
-      .filter(q => selectedQuestionIds.includes(q.id))
-      .map(q => {
-        const imgSrc = getQuestionImageSrc(q);
-        return {
-          ...q,
-          questionType: resolveQuestionType(q),
-          questionImageUrl: imgSrc || undefined,
-          imageUrl: imgSrc || undefined
-        };
-      });
 
     const origin = typeof window !== 'undefined'
       ? window.location.origin
@@ -892,6 +915,23 @@ export const CreateExamView: React.FC = () => {
                     Reset Date
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  onClick={handleSelectAllFiltered}
+                  disabled={filteredQuestions.length === 0}
+                  className={`sm:ml-auto px-3 py-1 rounded text-[11px] font-bold border whitespace-nowrap cursor-pointer transition disabled:opacity-50 ${
+                    allFilteredSelected
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-blue-50 text-[#002FA7] border-[#002FA7]/30 hover:bg-blue-100'
+                  }`}
+                >
+                  {allFilteredSelected
+                    ? `Unselect All (${filteredQuestions.length})`
+                    : dateFilter !== 'all'
+                    ? `Select All on Date (${filteredQuestions.length})`
+                    : `Select All Filtered (${filteredQuestions.length})`}
+                </button>
               </div>
 
               {uploadDateSummary.length > 0 && (
@@ -919,14 +959,14 @@ export const CreateExamView: React.FC = () => {
             </div>
           </div>
 
-          {/* Question List */}
-          <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+          {/* Scrollable Question List */}
+          <div className="space-y-2 max-h-[420px] overflow-y-auto overscroll-contain pr-1.5 border border-slate-200 rounded-lg p-2 bg-slate-50/40">
             {filteredQuestions.length === 0 ? (
               <div className="p-8 text-center text-slate-400 font-mono">
                 No questions found matching search.
               </div>
             ) : (
-              filteredQuestions.map(q => {
+              paginatedQuestions.map(q => {
                 const isChecked = selectedQuestionIds.includes(q.id);
                 return (
                   <div
@@ -1003,6 +1043,14 @@ export const CreateExamView: React.FC = () => {
               })
             )}
           </div>
+
+          <QuestionPickerPagination
+            totalItems={filteredQuestions.length}
+            currentPage={safePickerPage}
+            pageSize={pickerPageSize}
+            onPageChange={setPickerPage}
+            onPageSizeChange={setPickerPageSize}
+          />
         </div>
 
         {/* Submit */}

@@ -42,6 +42,7 @@ import {
   sortQuestionsBySequenceIfNumbered,
   sortQuestionsNewestFirst
 } from '../../utils/questionDate';
+import { QuestionPickerPagination } from './QuestionPickerPagination';
 import { Exam, ExamFolder, ExamSection, Question } from '../../types';
 import { MathText } from '../../utils/mathRenderer';
 import {
@@ -154,6 +155,8 @@ export const ExamManagementView: React.FC = () => {
   const [bankDateFilter, setBankDateFilter] = useState('all');
   const [bankDateFrom, setBankDateFrom] = useState('');
   const [bankDateTo, setBankDateTo] = useState('');
+  const [bankPage, setBankPage] = useState(1);
+  const [bankPageSize, setBankPageSize] = useState(20);
 
   // Inline Create & Attach Question state
   const [showCreateQuestionInline, setShowCreateQuestionInline] = useState(false);
@@ -985,6 +988,33 @@ export const ExamManagementView: React.FC = () => {
     });
     return sortQuestionsNewestFirst(matched);
   }, [questions, bankSearch, bankSubject, bankClassFilter, bankDateFilter, bankDateFrom, bankDateTo]);
+
+  useEffect(() => {
+    setBankPage(1);
+  }, [bankSearch, bankSubject, bankClassFilter, bankDateFilter, bankDateFrom, bankDateTo, bankPageSize]);
+
+  const bankTotalPages = Math.max(1, Math.ceil(filteredBankQuestions.length / bankPageSize));
+  const safeBankPage = Math.min(bankPage, bankTotalPages);
+  const paginatedBankQuestions = useMemo(() => {
+    const start = (safeBankPage - 1) * bankPageSize;
+    return filteredBankQuestions.slice(start, start + bankPageSize);
+  }, [filteredBankQuestions, safeBankPage, bankPageSize]);
+
+  const allBankFilteredSelected =
+    filteredBankQuestions.length > 0 &&
+    filteredBankQuestions.every(q => selectedQuestionIdsForModal.includes(q.id));
+
+  const handleToggleAllBankFiltered = () => {
+    const bankIds = filteredBankQuestions.map(q => q.id);
+    if (bankIds.length === 0) return;
+    if (allBankFilteredSelected) {
+      setSelectedQuestionIdsForModal(prev => prev.filter(id => !bankIds.includes(id)));
+      showToast(`Removed ${bankIds.length} filtered question${bankIds.length === 1 ? '' : 's'} from selection.`);
+    } else {
+      setSelectedQuestionIdsForModal(prev => Array.from(new Set([...prev, ...bankIds])));
+      showToast(`Selected all ${bankIds.length} matching question${bankIds.length === 1 ? '' : 's'}! Click Save Exam Changes to apply.`);
+    }
+  };
 
   return (
     <div className="space-y-6 font-sans text-xs">
@@ -2954,19 +2984,16 @@ export const ExamManagementView: React.FC = () => {
 
                       <button
                         type="button"
-                        onClick={() => {
-                          const bankIds = filteredBankQuestions.map(q => q.id);
-                          const allSelected = bankIds.every(id => selectedQuestionIdsForModal.includes(id));
-                          if (allSelected) {
-                            setSelectedQuestionIdsForModal(prev => prev.filter(id => !bankIds.includes(id)));
-                          } else {
-                            setSelectedQuestionIdsForModal(prev => Array.from(new Set([...prev, ...bankIds])));
-                          }
-                        }}
-                        className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-gray-800 rounded font-semibold text-[11px] cursor-pointer"
+                        onClick={handleToggleAllBankFiltered}
+                        disabled={filteredBankQuestions.length === 0}
+                        className={`px-3 py-1.5 rounded font-semibold text-[11px] cursor-pointer border transition disabled:opacity-50 ${
+                          allBankFilteredSelected
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-slate-100 hover:bg-slate-200 text-gray-800 border-gray-200'
+                        }`}
                       >
-                        {filteredBankQuestions.every(q => selectedQuestionIdsForModal.includes(q.id)) && filteredBankQuestions.length > 0
-                          ? 'Deselect Filtered'
+                        {allBankFilteredSelected
+                          ? `Deselect All (${filteredBankQuestions.length})`
                           : `Select All Filtered (${filteredBankQuestions.length})`}
                       </button>
                     </div>
@@ -3089,6 +3116,23 @@ export const ExamManagementView: React.FC = () => {
                             Reset Date
                           </button>
                         )}
+
+                        <button
+                          type="button"
+                          onClick={handleToggleAllBankFiltered}
+                          disabled={filteredBankQuestions.length === 0}
+                          className={`sm:ml-auto px-3 py-1 rounded text-[11px] font-bold border whitespace-nowrap cursor-pointer transition disabled:opacity-50 ${
+                            allBankFilteredSelected
+                              ? 'bg-slate-900 text-white border-slate-900'
+                              : 'bg-blue-50 text-[#002FA7] border-[#002FA7]/30 hover:bg-blue-100'
+                          }`}
+                        >
+                          {allBankFilteredSelected
+                            ? `Unselect All (${filteredBankQuestions.length})`
+                            : bankDateFilter !== 'all'
+                            ? `Select All on Date (${filteredBankQuestions.length})`
+                            : `Select All Filtered (${filteredBankQuestions.length})`}
+                        </button>
                       </div>
 
                       {bankUploadDateSummary.length > 0 && (
@@ -3116,14 +3160,14 @@ export const ExamManagementView: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Question Checklist */}
-                  <div className="space-y-2">
+                  {/* Scrollable Question Checklist */}
+                  <div className="space-y-2 max-h-[420px] overflow-y-auto overscroll-contain pr-1.5 border border-gray-200 rounded-lg p-2 bg-white">
                     {filteredBankQuestions.length === 0 ? (
-                      <div className="p-8 text-center text-gray-400 font-mono bg-white rounded border border-gray-200">
+                      <div className="p-8 text-center text-gray-400 font-mono bg-white rounded">
                         No questions found matching your search.
                       </div>
                     ) : (
-                      filteredBankQuestions.map(q => {
+                      paginatedBankQuestions.map(q => {
                         const isChecked = selectedQuestionIdsForModal.includes(q.id);
                         return (
                           <div
@@ -3220,6 +3264,14 @@ export const ExamManagementView: React.FC = () => {
                       })
                     )}
                   </div>
+
+                  <QuestionPickerPagination
+                    totalItems={filteredBankQuestions.length}
+                    currentPage={safeBankPage}
+                    pageSize={bankPageSize}
+                    onPageChange={setBankPage}
+                    onPageSizeChange={setBankPageSize}
+                  />
                 </div>
               )}
             </div>
