@@ -132,8 +132,9 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
       setDurationMinutes(String(result.metadata.durationMinutes || 60));
       setTargetExamId(CREATE_NEW_EXAM_VALUE);
       setProgressPct(100);
+      const autoAns = result.metadata.autoAnswerCount || 0;
       showToast(
-        `Extracted ${result.questions.length} question${result.questions.length === 1 ? '' : 's'} from "${file.name}"!`
+        `Extracted ${result.questions.length} question${result.questions.length === 1 ? '' : 's'} from "${file.name}"${autoAns > 0 ? ` (${autoAns} answer keys auto-filled!)` : '!'}`
       );
     } catch (err) {
       console.error('PDF extraction error:', err);

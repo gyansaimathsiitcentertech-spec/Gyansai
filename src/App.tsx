@@ -326,14 +326,51 @@ const PortalMainContent: React.FC = () => {
     }
     setSubmittingBannerPasscode(true);
     try {
-      const res = cloudSessionMeta?.needsPasswordClaim
-        ? await claimCloudPasscode(trimmed)
-        : await loginAdmin(trimmed);
-      if (res.success) {
+      if (cloudSessionMeta?.needsPasswordClaim) {
+        const res = await claimCloudPasscode(trimmed);
+        if (res.success) {
+          setBannerPasscode('');
+          setShowBannerPasscode(false);
+        } else if (res.error) {
+          showToast(res.error, 'error');
+        }
+        return;
+      }
+
+      const res = await loginAdmin(trimmed);
+      if (!res.success) {
+        if (res.error) {
+          showToast(res.error, 'error');
+        }
+        return;
+      }
+      if (res.cloudConnected) {
         setBannerPasscode('');
         setShowBannerPasscode(false);
-      } else if (res.error) {
-        showToast(res.error, 'error');
+        return;
+      }
+
+      const isPreviewHost =
+        typeof window !== 'undefined' &&
+        (window.location.hostname.includes('ais-dev-') ||
+          window.location.hostname.includes('ais-pre-') ||
+          window.location.hostname === 'localhost');
+
+      if (isPreviewHost) {
+        showToast(
+          'This preview window cannot connect directly to your Vercel Cloud Sync backend. Open gyansaipp.vercel.app in a regular browser tab to sign in with Google or passcode.',
+          'error'
+        );
+      } else if (res.needsSetup) {
+        showToast(
+          'Server passcode is not set yet. Set ADMIN_PASSCODE in Vercel, run supabase-schema.sql in Supabase to enable passcode claim, or link once with Google.',
+          'error'
+        );
+      } else {
+        showToast(
+          'Password accepted locally, but Cloud Sync is not connected yet. Open gyansaipp.vercel.app in a normal browser tab to link Google once or configure ADMIN_PASSCODE.',
+          'error'
+        );
       }
     } finally {
       setSubmittingBannerPasscode(false);

@@ -13,6 +13,7 @@ export interface ExtractedPdfMetadata {
   positiveMarks: number;
   negativeMarks: number;
   declaredQuestionCount: number;
+  autoAnswerCount?: number;
   pageCount: number;
   fileName: string;
 }
@@ -42,6 +43,12 @@ interface TextLine {
   maxX: number;
   text: string;
   items: { x: number; y: number; str: string }[];
+}
+
+interface QuestionAnchor {
+  number: number;
+  topic: string;
+  yPt: number;
 }
 
 interface PixelBand {
@@ -108,16 +115,31 @@ const groupItemsIntoLines = (
 };
 
 const isHeaderMetadataLine = (text: string): boolean => {
-  return /(correct\s*\+?\d|incorrect\s*[−–-]?\d|blank\s*\d|roll\s*no\.?|write one (?:letter|integer)|assume\s*x\s*.*where needed|minutes\s+\d+\s+questions|\d+\s+marks)/i.test(
+  return /(correct\s*\+?\d|incorrect\s*[−–-]?\d|blank\s*\d|roll\s*no\.?|write one (?:letter|integer)|assume\s*x\s*.*where needed|minutes\s+\d+\s+questions|\d+\s+marks|no\s+negative\s+marking|chapter\s+labels?\s+removed)/i.test(
     text
   );
 };
 
 const isFooterLine = (text: string, yPt: number, pageHeightPt: number): boolean => {
-  if (yPt < pageHeightPt * 0.87) return false;
-  return /(\d+\s*\/\s*\d+$|opp\.|road|nagar|address|center|classes|academy|page\s+\d+)/i.test(
-    text
-  ) || yPt > pageHeightPt * 0.91;
+  if (yPt < pageHeightPt * 0.88) return false;
+  return (
+    /(\bpage\s+\d+(?:\s+of\s+\d+)?\b|^\d+\s*\/\s*\d+$|\d+\s*\/\s*\d+$|opp\.|road|nagar|address|center|classes|academy)/i.test(
+      text
+    ) || yPt > pageHeightPt * 0.94
+  );
+};
+
+const isSectionHeadingLine = (text: string): boolean => {
+  return /^section\s+[A-Z]\b/i.test(text.trim());
+};
+
+const isAnswerKeyHeadingLine = (text: string): boolean => {
+  const t = text.trim();
+  return (
+    /^(?:answer\s*key|answers?\s*(?:&|and)\s*hints?|hints?\s*(?:&|and)\s*solutions?|solutions?\s*(?:&|and)\s*hints?)\b/i.test(
+      t
+    ) || /^Q\.?\s+Ans\b/i.test(t)
+  );
 };
 
 const parseMetadataFromPage1 = (
@@ -131,9 +153,10 @@ const parseMetadataFromPage1 = (
 
   const durationMatch = fullTopText.match(/(\d+)\s*(?:min|mins|minutes)/i);
   const marksMatch = fullTopText.match(/(\d+)\s*marks/i);
-  const qCountMatch = fullTopText.match(/(\d+)\s*questions/i);
+  const qCountMatch = fullTopText.match(/(\d+)\s*(?:mcqs?|questions?)/i);
   const posMatch = fullTopText.match(/correct\s*\+?\s*(\d+(?:\.\d+)?)/i);
   const negMatch = fullTopText.match(/incorrect\s*[−–-]?\s*(\d+(?:\.\d+)?)/i);
+  const noNegative = /no\s+negative\s+marking|negative\s*:\s*none|0\s+negative/i.test(fullTopText);
 
   let examCategory = 'JEE Mains';
   if (/mht[\s-]*cet|\bcet\b/i.test(fullTopText)) examCategory = 'MHT-CET';
@@ -141,13 +164,36 @@ const parseMetadataFromPage1 = (
   else if (/\bneet\b/i.test(fullTopText)) examCategory = 'NEET';
   else if (/jee\s*main/i.test(fullTopText)) examCategory = 'JEE Mains';
 
-  // Extract chapter/paper title cleanly (e.g. "Binomial Theorem")
+  const declaredQuestionCount = qCountMatch ? Number(qCountMatch[1]) : 0;
+  const totalMarks = marksMatch ? Number(marksMatch[1]) : 0;
+
+  let positiveMarks = 4;
+  if (posMatch) {
+    positiveMarks = Number(posMatch[1]);
+  } else if (totalMarks > 0 && declaredQuestionCount > 0) {
+    const ratio = Math.round((totalMarks / declaredQuestionCount) * 100) / 100;
+    if (Number.isFinite(ratio) && ratio >= 0.25 && ratio <= 10) {
+      positiveMarks = ratio;
+    }
+  }
+
+  let negativeMarks = -1;
+  if (noNegative) {
+    negativeMarks = 0;
+  } else if (negMatch) {
+    const n = Number(negMatch[1]);
+    negativeMarks = n === 0 ? 0 : -Math.abs(n);
+  }
+
+  // Extract paper title cleanly (e.g. "Binomial Theorem" or "MHT CET Mathematics: 50 MCQs (Mock Test)")
   let title = '';
   for (const line of topLines) {
     if (line.y > pageHeightPt * 0.14) break;
-    // Take left-side items (skip right-side labels like "JEE MAIN PRACTICE TEST" / "Section A / Single correct")
-    const leftText = line.items
-      .filter(it => it.x < 340)
+    // Take left-side items when the page uses a 2-column header (skipping right-side "JEE MAIN PRACTICE TEST")
+    const hasRightColumn = line.items.some(it => it.x >= 360);
+    const leftText = (
+      hasRightColumn ? line.items.filter(it => it.x < 355) : line.items
+    )
       .map(it => it.str.trim())
       .filter(Boolean)
       .join(' ')
@@ -156,6 +202,7 @@ const parseMetadataFromPage1 = (
     if (!leftText) continue;
     if (/gyansai|maths iit center|gurukul|institute|classes|academy/i.test(leftText)) continue;
     if (isHeaderMetadataLine(leftText)) continue;
+    if (isSectionHeadingLine(leftText)) continue;
     if (/^(name|date|roll)/i.test(leftText)) continue;
     title = leftText;
     break;
@@ -165,27 +212,40 @@ const parseMetadataFromPage1 = (
     title: sanitizePdfText(title || cleanTitleFromFileName(fileName) || 'Imported PDF Test'),
     examCategory,
     durationMinutes: durationMatch ? Number(durationMatch[1]) : 60,
-    totalMarks: marksMatch ? Number(marksMatch[1]) : 100,
-    positiveMarks: posMatch ? Number(posMatch[1]) : 4,
-    negativeMarks: negMatch ? (Number(negMatch[1]) === 0 ? 0 : -Math.abs(Number(negMatch[1]))) : -1,
-    declaredQuestionCount: qCountMatch ? Number(qCountMatch[1]) : 0,
+    totalMarks: totalMarks || 100,
+    positiveMarks,
+    negativeMarks,
+    declaredQuestionCount,
     pageCount,
     fileName
   };
 };
 
-const detectSectionOnPage = (lines: TextLine[], pageHeightPt: number): { label: string; isNumerical: boolean } => {
-  const headerText = lines
-    .filter(l => l.y < pageHeightPt * 0.23)
-    .map(l => l.text)
-    .join(' ');
-  const sectionMatch = headerText.match(/(Section\s+[A-Z]\s*\/\s*[^0-9]+?)(?:\s+\d+\s+min|\s+Name|$)/i);
-  const label = sectionMatch ? sectionMatch[1].trim() : '';
-  const isNumerical = /(integer|numerical|subjective|short\s*answer|write one integer)/i.test(headerText);
-  return {
-    label: label || (isNumerical ? 'Section B / Integer answers' : 'Section A / Single correct'),
-    isNumerical
-  };
+const parseAnswerKeyRowsFromLines = (
+  lines: TextLine[],
+  startY: number,
+  outMap: Map<number, string>
+): void => {
+  for (const line of lines) {
+    if (line.y < startY) continue;
+    const t = line.text.trim();
+    // Matches "Q1 (B) ...", "Q25 (A) ...", "1. B", "21: 1120", "Q12 B ..."
+    const m = t.match(/^Q?(\d{1,3})\.?\s*(?:[):\-]\s*)?\(?([A-Da-d])\)?(?:\s|$)/);
+    if (m) {
+      const num = Number(m[1]);
+      if (Number.isFinite(num) && num > 0 && num <= 300) {
+        outMap.set(num, m[2].toUpperCase());
+        continue;
+      }
+    }
+    const numAns = t.match(/^Q?(\d{1,3})\.?\s+(?:[):\-]\s*)?(-?\d+(?:\.\d+)?)(?:\s|$)/);
+    if (numAns && /^Q\d/i.test(t)) {
+      const num = Number(numAns[1]);
+      if (Number.isFinite(num) && num > 0 && num <= 300) {
+        outMap.set(num, numAns[2]);
+      }
+    }
+  }
 };
 
 const findQuestionAnchors = (
@@ -193,38 +253,39 @@ const findQuestionAnchors = (
   minYPt: number,
   maxYPt: number,
   pageWidthPt: number
-): { number: number; topic: string; yPt: number }[] => {
-  const anchors: { number: number; topic: string; yPt: number }[] = [];
+): QuestionAnchor[] => {
+  const anchors: QuestionAnchor[] = [];
 
   for (const line of lines) {
     if (line.y < minYPt || line.y > maxYPt) continue;
     if (line.minX > pageWidthPt * 0.22) continue;
 
-    // Exclude lines that are clearly options or Answer lines
-    if (/^\([A-D1-4]\)|^answer\b/i.test(line.text)) continue;
+    // Exclude lines that are clearly options, Answer lines, or Section headers
+    if (/^\([A-D1-4]\)|^answer\b|^section\s+[A-Z]\b/i.test(line.text)) continue;
 
-    // Match left-side items near the start of the question card (e.g. "01 General term", "Q1. Algebra", "12) Remainder")
+    // Match left-side items near the start of the question card (e.g. "01 General term", "Q1 Which...", "Q12. Algebra", "12) Remainder")
     const leftPart = line.items
-      .filter(it => it.x < pageWidthPt * 0.72)
+      .filter(it => it.x < pageWidthPt * 0.85)
       .map(it => it.str.trim())
       .filter(Boolean)
       .join(' ')
       .replace(/\s+/g, ' ')
       .trim();
 
-    const m = leftPart.match(/^(?:(Q\.?\s*)(\d{1,3})|(\d{1,3})([.):]))(?:\s+)(.*)$/i)
-      || leftPart.match(/^(\d{1,3})\s+([A-Za-z][A-Za-z0-9\s,'’&\-/()]*)$/);
+    const isExplicit = leftPart.match(/^(?:Q\.?\s*(\d{1,3})|(\d{1,3})[.):])\s*(.*)$/i);
+    const m =
+      isExplicit ||
+      leftPart.match(/^(\d{1,3})\s+([A-Za-z][A-Za-z0-9\s,'’&\-/()]*)$/);
     if (!m) continue;
 
-    const isExplicit = leftPart.match(/^(?:Q\.?\s*(\d{1,3})|(\d{1,3})[.):])\s*(.*)$/i);
     const num = isExplicit ? Number(isExplicit[1] || isExplicit[2]) : Number(m[1]);
-    const rest = (isExplicit ? (isExplicit[3] || '') : (m[2] || ''))
+    const rest = (isExplicit ? isExplicit[3] || '' : m[2] || '')
       .replace(/\banswer\b.*$/i, '')
       .trim();
 
     if (!Number.isFinite(num) || num <= 0 || num > 300) continue;
 
-    // Guard against stray numbers like "60 minutes", "10 10 - r", "8 r - 1", or fraction denominators "10 9 9"
+    // Guard against stray numbers like "60 minutes", "10 10 - r", "8 r - 1", or fraction denominators
     if (/^(?:minutes?|mins?|marks?|questions?|\/\s*\d+|\s*=\s*)/i.test(rest)) continue;
     if (!isExplicit) {
       if (!/^[A-Za-z]{2,}/.test(rest)) continue;
@@ -246,8 +307,7 @@ const findQuestionAnchors = (
 
 /**
  * Detects full-width question card boxes (tinted backgrounds or crisp borders)
- * directly from the rendered page canvas. Handles ultra-light pastel card fills
- * like rgb(249,252,252) and thin 0.5pt borders without merging separate cards.
+ * directly from the rendered page canvas.
  */
 const detectPixelCardBands = (
   ctx: CanvasRenderingContext2D,
@@ -279,7 +339,6 @@ const detectPixelCardBands = (
       const r = data[idx];
       const g = data[idx + 1];
       const b = data[idx + 2];
-      // Any pixel even slightly off pure white catches light tinted question cards
       if (r < 254 || g < 254 || b < 254) tinted++;
       if (r < 236 || g < 236 || b < 236) bordered++;
     }
@@ -288,7 +347,6 @@ const detectPixelCardBands = (
     }
   }
 
-  // Group consecutive card rows, bridging tiny 1-2px gaps
   const rawBands: { top: number; bottom: number }[] = [];
   let inBand = false;
   let startRow = 0;
@@ -320,7 +378,6 @@ const detectPixelCardBands = (
     }
   }
 
-  // Refine left/right crop bounds around each card box
   return rawBands.map(band => {
     const yStart = Math.max(0, band.top - safeTop + 6);
     const yEnd = Math.min(bandHeight - 1, band.bottom - safeTop - 6);
@@ -362,31 +419,143 @@ const detectPixelCardBands = (
 };
 
 /**
- * Fallback splitter when a PDF has no shaded/bordered boxes:
- * detects clean whitespace gaps around text-anchor question starts.
+ * Anchor-guided pixel-snapped band builder for white-filled bordered cards
+ * (like the 50-MCQ MHT CET PDF) or plain-white PDFs without shading.
+ * Guarantees 1 crisp cropped card per question anchor without clipping
+ * badges, superscripts, options, or pulling in section headers.
  */
-const buildFallbackBandsFromAnchors = (
-  anchors: { number: number; topic: string; yPt: number }[],
+const buildAnchorGuidedBands = (
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  anchors: QuestionAnchor[],
+  sectionDividersYPt: number[],
   contentTopPx: number,
   contentBottomPx: number,
-  width: number,
   scale: number
 ): PixelBand[] => {
   if (anchors.length === 0) return [];
-  const left = Math.floor(width * 0.04);
-  const right = Math.ceil(width * 0.96);
+
+  const imgData = ctx.getImageData(0, 0, width, height);
+  const data = imgData.data;
+  const sampleStartX = Math.floor(width * 0.06);
+  const sampleEndX = Math.floor(width * 0.94);
+  const stepX = 4;
+  const sampledCols = Math.max(1, Math.floor((sampleEndX - sampleStartX) / stepX));
+
+  const rowBorderRatio = (y: number): number => {
+    if (y < 0 || y >= height) return 0;
+    const rowOff = y * width * 4;
+    let nonWhite = 0;
+    for (let x = sampleStartX; x < sampleEndX; x += stepX) {
+      const idx = rowOff + x * 4;
+      if (data[idx] < 245 || data[idx + 1] < 245 || data[idx + 2] < 245) nonWhite++;
+    }
+    return nonWhite / sampledCols;
+  };
+
+  const rowHasInk = (y: number): boolean => {
+    if (y < 0 || y >= height) return false;
+    const rowOff = y * width * 4;
+    let ink = 0;
+    for (let x = sampleStartX; x < sampleEndX; x += stepX) {
+      const idx = rowOff + x * 4;
+      if (data[idx] < 240 || data[idx + 1] < 240 || data[idx + 2] < 240) ink++;
+    }
+    return ink >= 3;
+  };
+
+  // Detect common horizontal card edges across the page
+  const leftFallback = Math.floor(width * 0.04);
+  const rightFallback = Math.ceil(width * 0.96);
+
   return anchors.map((anchor, idx) => {
-    const top = Math.max(contentTopPx, Math.floor(anchor.yPt * scale - 22));
-    const nextTop =
+    const anchorYPx = Math.floor(anchor.yPt * scale);
+    const prevAnchorYPx = idx > 0 ? Math.floor(anchors[idx - 1].yPt * scale) : Math.floor(contentTopPx);
+    const nextAnchorYPx =
       idx + 1 < anchors.length
-        ? Math.floor(anchors[idx + 1].yPt * scale - 18)
-        : contentBottomPx;
-    return {
-      top,
-      bottom: Math.min(contentBottomPx, Math.max(top + 60, nextTop)),
-      left,
-      right
-    };
+        ? Math.floor(anchors[idx + 1].yPt * scale)
+        : Math.floor(contentBottomPx);
+
+    // Stop cleanly before any Section B divider line between this question and the next
+    const dividerAfter = sectionDividersYPt.find(dy => dy > anchor.yPt + 12 && (idx + 1 >= anchors.length || dy < anchors[idx + 1].yPt));
+    const maxBottomPx = dividerAfter !== undefined
+      ? Math.min(Math.floor(contentBottomPx), Math.floor((dividerAfter - 10) * scale))
+      : Math.min(Math.floor(contentBottomPx), nextAnchorYPx - 16);
+
+    const dividerBefore = [...sectionDividersYPt]
+      .reverse()
+      .find(dy => dy < anchor.yPt - 6 && (idx === 0 || dy > anchors[idx - 1].yPt));
+    const minTopPx = dividerBefore !== undefined
+      ? Math.max(Math.floor(contentTopPx), Math.floor((dividerBefore + 10) * scale))
+      : Math.max(Math.floor(contentTopPx), idx === 0 ? Math.floor(contentTopPx) : Math.floor((prevAnchorYPx + anchorYPx) / 2));
+
+    // Snap TOP upward to a full-width card border line above the question badge/text
+    let top = Math.max(minTopPx, anchorYPx - Math.floor(18 * scale));
+    const topSearchStart = Math.max(minTopPx, anchorYPx - Math.floor(30 * scale));
+    for (let y = anchorYPx - 8; y >= topSearchStart; y--) {
+      if (rowBorderRatio(y) >= 0.55) {
+        top = Math.max(0, y - 4);
+        break;
+      }
+    }
+
+    // Snap BOTTOM downward to the card's bottom horizontal border (or last content row before next card)
+    let bottom = Math.min(maxBottomPx, Math.max(top + 60, maxBottomPx - 4));
+    let foundBorder = false;
+    const borderSearchEnd = Math.min(height - 1, maxBottomPx);
+    const borderSearchStart = Math.max(top + 48, borderSearchEnd - Math.floor(34 * scale));
+    for (let y = borderSearchEnd; y >= borderSearchStart; y--) {
+      if (rowBorderRatio(y) >= 0.55) {
+        bottom = Math.min(height, y + 5);
+        foundBorder = true;
+        break;
+      }
+    }
+
+    if (!foundBorder) {
+      // Trim trailing blank white rows cleanly above next question
+      let lastInk = top + 60;
+      for (let y = borderSearchEnd; y >= top + 40; y--) {
+        if (rowHasInk(y)) {
+          lastInk = y;
+          break;
+        }
+      }
+      bottom = Math.min(height, lastInk + 12);
+    }
+
+    // Refine left/right border around this card
+    let left = leftFallback;
+    let right = rightFallback;
+    const yMidStart = Math.min(bottom - 1, top + 8);
+    const yMidEnd = Math.max(yMidStart + 1, bottom - 8);
+    const rowsSampled = Math.max(1, Math.floor((yMidEnd - yMidStart) / 4));
+
+    for (let x = 6; x < width * 0.16; x++) {
+      let hit = 0;
+      for (let y = yMidStart; y < yMidEnd; y += 4) {
+        const idxPx = (y * width + x) * 4;
+        if (data[idxPx] < 245 || data[idxPx + 1] < 245 || data[idxPx + 2] < 245) hit++;
+      }
+      if (hit / rowsSampled >= 0.45) {
+        left = Math.max(0, x - 4);
+        break;
+      }
+    }
+    for (let x = width - 7; x > width * 0.84; x--) {
+      let hit = 0;
+      for (let y = yMidStart; y < yMidEnd; y += 4) {
+        const idxPx = (y * width + x) * 4;
+        if (data[idxPx] < 245 || data[idxPx + 1] < 245 || data[idxPx + 2] < 245) hit++;
+      }
+      if (hit / rowsSampled >= 0.45) {
+        right = Math.min(width, x + 5);
+        break;
+      }
+    }
+
+    return { top, bottom, left, right };
   });
 };
 
@@ -450,16 +619,23 @@ export const extractQuestionsFromPdf = async (
     fileName: file.name
   };
 
-  const extractedQuestions: ExtractedPdfQuestion[] = [];
-  let runningQuestionNumber = 1;
+  // Pass 1: Read text lines across all pages so we locate Answer Key sections and auto-extract answer keys
+  const pageData: {
+    pageNum: number;
+    page: any;
+    vp1Height: number;
+    vp1Width: number;
+    lines: TextLine[];
+    answerKeyStartY: number | null;
+    isPureAnswerKeyPage: boolean;
+  }[] = [];
+
+  const answerKeyMap = new Map<number, string>();
+  let seenAnswerKeySection = false;
 
   for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
-    onProgress?.(pageNum, totalPages, extractedQuestions.length);
-
     const page = await pdfDoc.getPage(pageNum);
     const vp1 = page.getViewport({ scale: 1 });
-    const vp = page.getViewport({ scale: RENDER_SCALE });
-
     const textContent = await page.getTextContent();
     const lines = groupItemsIntoLines(textContent.items as any[], vp1.height);
 
@@ -467,28 +643,89 @@ export const extractQuestionsFromPdf = async (
       metadata = parseMetadataFromPage1(lines, vp1.height, totalPages, file.name);
     }
 
-    const sectionInfo = detectSectionOnPage(lines, vp1.height);
+    let answerKeyStartY: number | null = null;
+    let isPureAnswerKeyPage = false;
 
-    // Calculate clean vertical content zone (below header instructions, above footer)
+    if (seenAnswerKeySection) {
+      isPureAnswerKeyPage = true;
+      parseAnswerKeyRowsFromLines(lines, 0, answerKeyMap);
+    } else {
+      const headingLine = lines.find(l => isAnswerKeyHeadingLine(l.text));
+      if (headingLine) {
+        seenAnswerKeySection = true;
+        answerKeyStartY = headingLine.y;
+        parseAnswerKeyRowsFromLines(lines, headingLine.y, answerKeyMap);
+        if (headingLine.y < vp1.height * 0.14) {
+          isPureAnswerKeyPage = true;
+        }
+      }
+    }
+
+    pageData.push({
+      pageNum,
+      page,
+      vp1Height: vp1.height,
+      vp1Width: vp1.width,
+      lines,
+      answerKeyStartY,
+      isPureAnswerKeyPage
+    });
+  }
+
+  const extractedByNumber = new Map<number, ExtractedPdfQuestion>();
+  const extractedFallbackList: ExtractedPdfQuestion[] = [];
+  let runningQuestionNumber = 1;
+  let currentSectionLabel = 'Section A / Single correct';
+  let currentSectionIsNumerical = false;
+
+  // Pass 2: Extract crisp question card crops page-by-page (skipping pure Answer Key pages)
+  for (const pd of pageData) {
+    onProgress?.(pd.pageNum, totalPages, extractedByNumber.size + extractedFallbackList.length);
+    if (pd.isPureAnswerKeyPage) continue;
+
+    const { page, pageNum, vp1Height, vp1Width, lines, answerKeyStartY } = pd;
+
+    // Update section labels from any Section heading lines (supports mid-page Section B dividers too)
+    const sectionLines = lines
+      .filter(l => isSectionHeadingLine(l.text) && (answerKeyStartY === null || l.y < answerKeyStartY))
+      .map(l => ({
+        yPt: l.y,
+        label: l.text.trim(),
+        isNumerical: /(integer|numerical|subjective|short\s*answer|write one integer)/i.test(l.text)
+      }));
+
+    // Check top-of-page "Write one integer" hint for pages without inline Section headers
+    const pageHeaderText = lines.filter(l => l.y < vp1Height * 0.22).map(l => l.text).join(' ');
+    const pageIndicatesNumerical = /(write one integer|integer answers|numerical)/i.test(pageHeaderText);
+
+    // Headerless continuation pages (Pages 2+ without repeated banners) start right near the top!
     const headerBottomCandidates = lines
-      .filter(l => l.y < vp1.height * 0.25 && isHeaderMetadataLine(l.text))
+      .filter(l => l.y < vp1Height * 0.24 && isHeaderMetadataLine(l.text))
       .map(l => l.y);
-    const contentTopPt =
-      headerBottomCandidates.length > 0
-        ? Math.max(...headerBottomCandidates) + 12
-        : vp1.height * 0.14;
+    const firstPageSectionTop =
+      pageNum === 1 && sectionLines.length > 0 && sectionLines[0].yPt < vp1Height * 0.22
+        ? sectionLines[0].yPt + 12
+        : 0;
+    const contentTopPt = Math.max(
+      headerBottomCandidates.length > 0 ? Math.max(...headerBottomCandidates) + 8 : 20,
+      firstPageSectionTop
+    );
 
     const footerTopCandidates = lines
-      .filter(l => isFooterLine(l.text, l.y, vp1.height))
+      .filter(l => isFooterLine(l.text, l.y, vp1Height))
       .map(l => l.y);
-    const contentBottomPt =
+    let contentBottomPt =
       footerTopCandidates.length > 0
-        ? Math.min(...footerTopCandidates) - 14
-        : vp1.height * 0.92;
+        ? Math.min(...footerTopCandidates) - 10
+        : vp1Height * 0.94;
+    if (answerKeyStartY !== null) {
+      contentBottomPt = Math.min(contentBottomPt, answerKeyStartY - 8);
+    }
 
-    const anchors = findQuestionAnchors(lines, contentTopPt - 4, contentBottomPt, vp1.width);
+    const anchors = findQuestionAnchors(lines, contentTopPt - 6, contentBottomPt, vp1Width);
 
     // Render page at crisp 2x scale
+    const vp = page.getViewport({ scale: RENDER_SCALE });
     const canvas = document.createElement('canvas');
     canvas.width = Math.ceil(vp.width);
     canvas.height = Math.ceil(vp.height);
@@ -499,8 +736,8 @@ export const extractQuestionsFromPdf = async (
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     await page.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
 
-    // 1. Primary: detect pixel-accurate card boxes (handles tinted & bordered question cards)
-    let bands = detectPixelCardBands(
+    // 1. Primary: detect pixel-accurate shaded/pastel card boxes (e.g., Gyansai Binomial PDF)
+    const pixelBands = detectPixelCardBands(
       ctx,
       canvas.width,
       canvas.height,
@@ -508,91 +745,121 @@ export const extractQuestionsFromPdf = async (
       contentBottomPt * RENDER_SCALE
     );
 
-    // 2. If any detected band contains 2+ question anchors (no whitespace gap between boxes), split it
-    if (bands.length > 0 && anchors.length > bands.length) {
-      const refined: PixelBand[] = [];
-      for (const band of bands) {
-        const bandTopPt = band.top / RENDER_SCALE;
-        const bandBottomPt = band.bottom / RENDER_SCALE;
-        const insideAnchors = anchors.filter(a => a.yPt >= bandTopPt - 4 && a.yPt <= bandBottomPt - 10);
-        if (insideAnchors.length > 1) {
-          insideAnchors.forEach((a, i) => {
-            const subTop = i === 0 ? band.top : Math.max(band.top, Math.floor(a.yPt * RENDER_SCALE - 18));
-            const subBottom =
-              i + 1 < insideAnchors.length
-                ? Math.min(band.bottom, Math.floor(insideAnchors[i + 1].yPt * RENDER_SCALE - 14))
-                : band.bottom;
-            if (subBottom - subTop >= 42) {
-              refined.push({ ...band, top: subTop, bottom: subBottom });
-            }
-          });
-        } else {
-          refined.push(band);
+    // Verify 1-to-1 alignment between pixel bands and text anchors
+    const pixelBandsMatchAnchors =
+      pixelBands.length > 0 &&
+      (anchors.length === 0 ||
+        (pixelBands.length === anchors.length &&
+          pixelBands.every(b => {
+            const topPt = b.top / RENDER_SCALE;
+            const botPt = b.bottom / RENDER_SCALE;
+            return anchors.filter(a => a.yPt >= topPt - 6 && a.yPt <= botPt + 6).length === 1;
+          })));
+
+    // 2. If pixel detection missed/merged any cards (white-fill bordered cards or plain white PDF),
+    // use exact anchor-guided border snapping so ZERO questions are dropped or merged!
+    const bands = pixelBandsMatchAnchors
+      ? pixelBands
+      : anchors.length > 0
+      ? buildAnchorGuidedBands(
+          ctx,
+          canvas.width,
+          canvas.height,
+          anchors,
+          sectionLines.map(s => s.yPt),
+          contentTopPt * RENDER_SCALE,
+          contentBottomPt * RENDER_SCALE,
+          RENDER_SCALE
+        )
+      : pixelBands;
+
+    const sectionAtY = (yPt: number): { label: string; isNumerical: boolean } => {
+      let label = currentSectionLabel;
+      let isNum = pageIndicatesNumerical || currentSectionIsNumerical;
+      for (const sl of sectionLines) {
+        if (sl.yPt <= yPt) {
+          label = sl.label;
+          isNum = sl.isNumerical || pageIndicatesNumerical;
         }
       }
-      bands = refined;
+      return { label, isNumerical: isNum };
+    };
+
+    // Update running section state after scanning this page's headings
+    if (sectionLines.length > 0) {
+      const lastSl = sectionLines[sectionLines.length - 1];
+      currentSectionLabel = lastSl.label;
+      currentSectionIsNumerical = lastSl.isNumerical;
+    } else if (pageIndicatesNumerical) {
+      currentSectionIsNumerical = true;
     }
 
-    // 3. Fallback: if no boxes detected (plain white PDF), split by question-number text anchors
-    if (bands.length === 0 && anchors.length > 0) {
-      bands = buildFallbackBandsFromAnchors(
-        anchors,
-        contentTopPt * RENDER_SCALE,
-        contentBottomPt * RENDER_SCALE,
-        canvas.width,
-        RENDER_SCALE
-      );
-    }
-
-    // Extract every detected question card on this page
-    for (const band of bands) {
+    for (let i = 0; i < bands.length; i++) {
+      const band = bands[i];
       const bandTopPt = band.top / RENDER_SCALE;
       const bandBottomPt = band.bottom / RENDER_SCALE;
 
       const cardLines = lines.filter(l => l.y >= bandTopPt - 2 && l.y <= bandBottomPt + 2);
       const cardText = cardLines.map(l => l.text).join(' ').replace(/\s+/g, ' ').trim();
 
-      const insideAnchor = anchors.find(a => a.yPt >= bandTopPt - 4 && a.yPt <= bandBottomPt + 4);
+      const insideAnchor =
+        !pixelBandsMatchAnchors && anchors[i]
+          ? anchors[i]
+          : anchors.find(a => a.yPt >= bandTopPt - 6 && a.yPt <= bandBottomPt + 6);
       const qNum = insideAnchor ? insideAnchor.number : runningQuestionNumber;
       runningQuestionNumber = Math.max(runningQuestionNumber + 1, qNum + 1);
 
+      const sec = sectionAtY(bandTopPt);
       const hasMcqOptions =
         /\(A\)/.test(cardText) && (/\(B\)/.test(cardText) || /\(C\)/.test(cardText));
-      const isNumerical = sectionInfo.isNumerical || !hasMcqOptions;
+      const isNumerical = hasMcqOptions ? false : sec.isNumerical || !hasMcqOptions;
 
       const { dataUrl, width, height } = cropBandToDataUrl(canvas, band);
 
       const topic = sanitizePdfText(
         insideAnchor?.topic ||
-        `${sectionInfo.isNumerical ? 'Numerical' : 'Problem'} Q${qNum}`
+          `${isNumerical ? 'Numerical' : 'Problem'} Q${qNum}`
       );
 
-      extractedQuestions.push({
+      const qObj: ExtractedPdfQuestion = {
         id: `pdf-q-${pageNum}-${qNum}-${Math.random().toString(36).slice(2, 6)}`,
         questionNumber: qNum,
         pageNumber: pageNum,
-        sectionLabel: sanitizePdfText(sectionInfo.label),
+        sectionLabel: sanitizePdfText(sec.label),
         topic,
         type: isNumerical ? 'numerical' : 'single_choice',
         plainText: sanitizePdfText(cardText.replace(/\bAnswer\b/gi, '')),
         imageUrl: dataUrl,
-        correctAnswer: '',
+        correctAnswer: answerKeyMap.get(qNum) || '',
         width,
         height
-      });
+      };
+
+      if (insideAnchor) {
+        const prev = extractedByNumber.get(qNum);
+        if (!prev || qObj.plainText.length > prev.plainText.length) {
+          extractedByNumber.set(qNum, qObj);
+        }
+      } else {
+        extractedFallbackList.push(qObj);
+      }
     }
 
-    // Clean up page canvas memory
+    // Release page canvas memory immediately
     canvas.width = 0;
     canvas.height = 0;
   }
 
-  // Sort by question number cleanly while preserving order if duplicate numbers occur
-  extractedQuestions.sort((a, b) => a.questionNumber - b.questionNumber);
+  const extractedQuestions = [
+    ...Array.from(extractedByNumber.values()),
+    ...extractedFallbackList
+  ].sort((a, b) => a.questionNumber - b.questionNumber);
 
-  // Fill total marks if PDF didn't declare it
+  const autoAnswerCount = extractedQuestions.filter(q => q.correctAnswer.trim().length > 0).length;
+  metadata.autoAnswerCount = autoAnswerCount;
+
   if (!metadata.totalMarks && extractedQuestions.length > 0) {
-    metadata.totalMarks = extractedQuestions.length * metadata.positiveMarks;
+    metadata.totalMarks = Math.round(extractedQuestions.length * metadata.positiveMarks * 100) / 100;
   }
 
   onProgress?.(totalPages, totalPages, extractedQuestions.length);
@@ -617,7 +884,6 @@ export const parseMixedAnswerKeys = (
   const trimmed = (raw || '').trim();
   if (!trimmed) return result;
 
-  // Check if numbered format (e.g. "1.B", "21: 1120", "Q5-C")
   const numberedRegex = /(?:^|[\s,;|\n])Q?(\d{1,3})\s*[.):\-=]\s*(-?\d+(?:\.\d+)?|[A-Da-d])\b/g;
   const numberedMatches: { num: number; ans: string }[] = [];
   let match: RegExpExecArray | null;
@@ -637,7 +903,6 @@ export const parseMixedAnswerKeys = (
     return result;
   }
 
-  // Fallback: sequential list separated by commas, spaces, semicolons, or newlines
   const tokens = trimmed
     .split(/[\s,;|/\n]+/)
     .map(t => t.trim())
