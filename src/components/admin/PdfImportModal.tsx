@@ -9,12 +9,14 @@ import {
   CheckCircle2,
   ZoomIn,
   AlertCircle,
-  Sparkles
+  Sparkles,
+  FileCheck2
 } from 'lucide-react';
 import { usePortal } from '../../context/PortalContext';
 import { Question } from '../../types';
 import {
   extractQuestionsFromPdf,
+  extractAnswerKeyFromFile,
   parseMixedAnswerKeys,
   type ExtractedPdfMetadata,
   type ExtractedPdfQuestion
@@ -47,14 +49,23 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
   } = usePortal();
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const answerKeyInputRef = useRef<HTMLInputElement>(null);
 
   const [isExtracting, setIsExtracting] = useState(false);
+  const [isReadingKey, setIsReadingKey] = useState(false);
   const [progressText, setProgressText] = useState('');
   const [progressPct, setProgressPct] = useState(0);
   const [extractError, setExtractError] = useState<string | null>(null);
 
   const [metadata, setMetadata] = useState<ExtractedPdfMetadata | null>(null);
   const [items, setItems] = useState<ExtractedPdfQuestion[]>([]);
+
+  // Optional separate Answer Key file state
+  const [pendingAnswerKeyMap, setPendingAnswerKeyMap] = useState<Map<number, string>>(
+    () => new Map()
+  );
+  const [answerKeyFileName, setAnswerKeyFileName] = useState<string>('');
+  const [answerKeyMatchCount, setAnswerKeyMatchCount] = useState<number>(0);
 
   // Import target settings
   const [targetExamId, setTargetExamId] = useState<string>('');
@@ -71,11 +82,15 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
 
   const resetState = () => {
     setIsExtracting(false);
+    setIsReadingKey(false);
     setProgressText('');
     setProgressPct(0);
     setExtractError(null);
     setMetadata(null);
     setItems([]);
+    setPendingAnswerKeyMap(new Map());
+    setAnswerKeyFileName('');
+    setAnswerKeyMatchCount(0);
     setBulkAnswerInput('');
     setZoomedItem(null);
     setTargetExamId('');
@@ -93,6 +108,75 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
         : '11th';
     setTargetClass(validCls);
   }, [isOpen, defaultTargetClass]);
+
+  const applyAnswerKeyMapToItems = (
+    sourceItems: ExtractedPdfQuestion[],
+    keyMap: Map<number, string>
+  ): { merged: ExtractedPdfQuestion[]; matched: number } => {
+    let matched = 0;
+    const merged = sourceItems.map(item => {
+      const val = keyMap.get(item.questionNumber);
+      if (val !== undefined && val.trim().length > 0) {
+        matched++;
+        return { ...item, correctAnswer: val.trim() };
+      }
+      return item;
+    });
+    return { merged, matched };
+  };
+
+  const handleProcessAnswerKeyFile = async (file: File) => {
+    if (!file) return;
+    if (!/\.(pdf|txt|csv)$/i.test(file.name) && file.type !== 'application/pdf' && !file.type.startsWith('text/')) {
+      showToast('Please choose a .pdf, .txt, or .csv Answer Key file.', 'error');
+      return;
+    }
+
+    setIsReadingKey(true);
+    try {
+      const { answers, count, fileName } = await extractAnswerKeyFromFile(file);
+      if (count === 0) {
+        showToast(
+          `No answers found in "${fileName}". Try pasting keys like "1.B 2.D 3.A" directly.`,
+          'error'
+        );
+        return;
+      }
+
+      setPendingAnswerKeyMap(answers);
+      setAnswerKeyFileName(fileName);
+
+      if (items.length > 0) {
+        const { merged, matched } = applyAnswerKeyMapToItems(items, answers);
+        setItems(merged);
+        setAnswerKeyMatchCount(matched);
+        showToast(
+          `Synced ${matched}/${items.length} answers from "${fileName}"!`
+        );
+      } else {
+        setAnswerKeyMatchCount(count);
+        showToast(
+          `Answer key ready (${count} answers from "${fileName}"). Now upload the Question Paper PDF to merge!`
+        );
+      }
+    } catch (err) {
+      console.error('Answer key extraction error:', err);
+      showToast(
+        err instanceof Error
+          ? `Could not read answer key: ${err.message}`
+          : 'Could not read answer key file.',
+        'error'
+      );
+    } finally {
+      setIsReadingKey(false);
+    }
+  };
+
+  const handleClearAnswerKey = () => {
+    setPendingAnswerKeyMap(new Map());
+    setAnswerKeyFileName('');
+    setAnswerKeyMatchCount(0);
+  };
 
   const handleProcessPdfFile = async (file: File) => {
     if (!file) return;
@@ -123,8 +207,17 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
         return;
       }
 
+      let finalQuestions = result.questions;
+      let mergedCount = 0;
+      if (pendingAnswerKeyMap.size > 0) {
+        const mergedRes = applyAnswerKeyMapToItems(result.questions, pendingAnswerKeyMap);
+        finalQuestions = mergedRes.merged;
+        mergedCount = mergedRes.matched;
+        setAnswerKeyMatchCount(mergedCount);
+      }
+
       setMetadata(result.metadata);
-      setItems(result.questions);
+      setItems(finalQuestions);
       setNewExamTitle(result.metadata.title);
       setExamTag(result.metadata.examCategory || 'JEE Mains');
       setPositiveMarks(String(result.metadata.positiveMarks || 4));
@@ -132,9 +225,15 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
       setDurationMinutes(String(result.metadata.durationMinutes || 60));
       setTargetExamId(CREATE_NEW_EXAM_VALUE);
       setProgressPct(100);
-      const autoAns = result.metadata.autoAnswerCount || 0;
+      const totalAnsSet = finalQuestions.filter(q => q.correctAnswer.trim().length > 0).length;
       showToast(
-        `Extracted ${result.questions.length} question${result.questions.length === 1 ? '' : 's'} from "${file.name}"${autoAns > 0 ? ` (${autoAns} answer keys auto-filled!)` : '!'}`
+        `Extracted ${finalQuestions.length} question${finalQuestions.length === 1 ? '' : 's'} from "${file.name}"${
+          mergedCount > 0
+            ? ` & synced ${mergedCount}/${finalQuestions.length} answers from Answer Key!`
+            : totalAnsSet > 0
+            ? ` (${totalAnsSet} answer keys auto-filled!)`
+            : '!'
+        }`
       );
     } catch (err) {
       console.error('PDF extraction error:', err);
@@ -389,6 +488,17 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
               if (fileInputRef.current) fileInputRef.current.value = '';
             }}
           />
+          <input
+            ref={answerKeyInputRef}
+            type="file"
+            accept=".pdf,application/pdf,.txt,.csv,text/plain,text/csv"
+            className="hidden"
+            onChange={e => {
+              const f = e.target.files?.[0];
+              if (f) handleProcessAnswerKeyFile(f);
+              if (answerKeyInputRef.current) answerKeyInputRef.current.value = '';
+            }}
+          />
 
           {/* Extracting Progress */}
           {isExtracting && (
@@ -424,25 +534,89 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
             </div>
           )}
 
-          {/* Drop Zone (when no items extracted yet) */}
+          {/* Two-Slot Drop Zone: Question Paper (required) + Answer Key (optional) */}
           {!isExtracting && items.length === 0 && (
-            <div
-              onDragOver={e => e.preventDefault()}
-              onDrop={e => {
-                e.preventDefault();
-                const f = e.dataTransfer.files?.[0];
-                if (f) handleProcessPdfFile(f);
-              }}
-              onClick={() => fileInputRef.current?.click()}
-              className="py-12 px-6 border-2 border-dashed border-blue-300 hover:border-[#002FA7] bg-blue-50/40 rounded-xl text-center cursor-pointer transition space-y-2"
-            >
-              <Upload className="w-8 h-8 text-[#002FA7] mx-auto" />
-              <div className="text-sm font-bold text-slate-900">
-                Drop your Question Paper PDF here or click to browse
+            <div className="grid grid-cols-1 md:grid-cols-5 gap-3.5">
+              {/* Slot 1: Question Paper PDF */}
+              <div
+                onDragOver={e => e.preventDefault()}
+                onDrop={e => {
+                  e.preventDefault();
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) handleProcessPdfFile(f);
+                }}
+                onClick={() => fileInputRef.current?.click()}
+                className="md:col-span-3 py-10 px-6 border-2 border-dashed border-blue-300 hover:border-[#002FA7] bg-blue-50/40 rounded-xl text-center cursor-pointer transition space-y-2 flex flex-col items-center justify-center"
+              >
+                <Upload className="w-8 h-8 text-[#002FA7]" />
+                <div className="text-sm font-bold text-slate-900">
+                  1. Question Paper PDF <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-[#002FA7] text-white ml-1">Required</span>
+                </div>
+                <p className="text-xs text-slate-500 max-w-sm">
+                  Drop your PDF here or click to browse. Supports boxed cards, ExamBro borderless papers, multi-page MCQs, diagrams &amp; Integer sections.
+                </p>
+                {answerKeyFileName && (
+                  <div className="mt-1 px-2.5 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-semibold">
+                    Will auto-merge with {pendingAnswerKeyMap.size} answer keys from &quot;{answerKeyFileName}&quot;
+                  </div>
+                )}
               </div>
-              <p className="text-xs text-slate-500 max-w-md mx-auto">
-                Works with multi-page test PDFs containing Section A (MCQ A–D) and Section B (Integer / Numerical answers). All math formulas are cropped cleanly as crisp images.
-              </p>
+
+              {/* Slot 2: Optional Answer Key File */}
+              <div
+                onDragOver={e => e.preventDefault()}
+                onDrop={e => {
+                  e.preventDefault();
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) handleProcessAnswerKeyFile(f);
+                }}
+                onClick={() => answerKeyInputRef.current?.click()}
+                className={`md:col-span-2 py-8 px-5 border-2 border-dashed rounded-xl text-center cursor-pointer transition space-y-2 flex flex-col items-center justify-center ${
+                  answerKeyFileName
+                    ? 'border-emerald-400 bg-emerald-50/60 hover:border-emerald-600'
+                    : 'border-slate-300 hover:border-emerald-500 bg-slate-50/70'
+                }`}
+              >
+                {isReadingKey ? (
+                  <Loader2 className="w-7 h-7 text-emerald-600 animate-spin" />
+                ) : answerKeyFileName ? (
+                  <FileCheck2 className="w-7 h-7 text-emerald-600" />
+                ) : (
+                  <KeyRound className="w-7 h-7 text-slate-500" />
+                )}
+                <div className="text-sm font-bold text-slate-900">
+                  2. Answer Key{' '}
+                  <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 ml-1">
+                    Optional
+                  </span>
+                </div>
+                {answerKeyFileName ? (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-bold text-emerald-800 break-all">
+                      {answerKeyFileName}
+                    </div>
+                    <div className="inline-block px-2 py-0.5 rounded bg-emerald-600 text-white font-mono text-[10px] font-bold">
+                      {pendingAnswerKeyMap.size} Answers Ready
+                    </div>
+                    <div>
+                      <button
+                        type="button"
+                        onClick={e => {
+                          e.stopPropagation();
+                          handleClearAnswerKey();
+                        }}
+                        className="text-[11px] text-red-600 font-semibold hover:underline cursor-pointer"
+                      >
+                        Remove Answer Key
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-500 max-w-[230px]">
+                    Upload a separate Answer Key (<strong>PDF, TXT, or CSV</strong>) to auto-sync answers — or skip and set answers after importing.
+                  </p>
+                )}
+              </div>
             </div>
           )}
 
@@ -582,25 +756,68 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                 </div>
               </div>
 
-              {/* Bulk Answer Key Setter */}
-              <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center gap-2">
-                <div className="flex items-center gap-2 flex-1 min-w-0">
-                  <KeyRound className="w-4 h-4 text-[#002FA7] shrink-0" />
+              {/* Answer Key File Merge + Bulk Paste Bar */}
+              <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <KeyRound className="w-4 h-4 text-[#002FA7] shrink-0" />
+                    <span className="text-[11px] font-bold text-slate-800">
+                      Sync Answer Key (Optional):
+                    </span>
+                    {answerKeyFileName ? (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-emerald-100 border border-emerald-300 text-emerald-900 text-[11px] font-semibold">
+                        <FileCheck2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                        <span className="truncate max-w-[180px]">{answerKeyFileName}</span>
+                        <span className="font-mono text-[10px] font-bold text-emerald-700">
+                          ({answerKeyMatchCount}/{items.length} synced)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleClearAnswerKey}
+                          className="ml-0.5 text-emerald-700 hover:text-red-600 cursor-pointer"
+                          title="Clear attached answer key"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    ) : (
+                      <span className="text-[11px] text-slate-500">
+                        Upload a separate Answer Key file or paste keys below
+                      </span>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={isReadingKey}
+                    onClick={() => answerKeyInputRef.current?.click()}
+                    className="px-3 py-1.5 bg-white hover:bg-emerald-50 border border-emerald-300 text-emerald-800 font-bold rounded-lg text-[11px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition touch-manipulation"
+                  >
+                    {isReadingKey ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5" />
+                    )}
+                    <span>{answerKeyFileName ? 'Replace Answer Key' : 'Upload Answer Key PDF/TXT'}</span>
+                  </button>
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2">
                   <input
                     type="text"
                     value={bulkAnswerInput}
                     onChange={e => setBulkAnswerInput(e.target.value)}
-                    placeholder="Optional quick keys: e.g. 1.B 2.D 3.A ... 21.1120 22.701  (or leave blank & set later)"
+                    placeholder="Or paste keys: e.g. 1.B 2.D 3.A ... 21.1120 22.701  (or leave blank & set later)"
                     className="flex-1 min-w-0 px-3 py-2 border border-blue-200 rounded-lg bg-white text-base sm:text-xs font-mono focus:outline-none focus:border-[#002FA7]"
                   />
+                  <button
+                    type="button"
+                    onClick={handleApplyBulkKeys}
+                    className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 text-white font-bold rounded-lg text-xs cursor-pointer shrink-0 transition touch-manipulation"
+                  >
+                    Apply Keys
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleApplyBulkKeys}
-                  className="px-4 py-2 bg-[#002FA7] hover:bg-blue-800 text-white font-bold rounded-lg text-xs cursor-pointer shrink-0 transition touch-manipulation"
-                >
-                  Apply Keys
-                </button>
               </div>
 
               {/* Extracted Question Cards List */}
