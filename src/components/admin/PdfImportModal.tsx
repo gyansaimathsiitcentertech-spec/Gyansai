@@ -60,12 +60,16 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
   const [metadata, setMetadata] = useState<ExtractedPdfMetadata | null>(null);
   const [items, setItems] = useState<ExtractedPdfQuestion[]>([]);
 
-  // Optional separate Answer Key file state
+  // Optional separate Answer Key file state (supports PDF, scanned PDF, Image, TXT, CSV)
   const [pendingAnswerKeyMap, setPendingAnswerKeyMap] = useState<Map<number, string>>(
     () => new Map()
   );
   const [answerKeyFileName, setAnswerKeyFileName] = useState<string>('');
+  const [answerKeyPreviewUrl, setAnswerKeyPreviewUrl] = useState<string>('');
+  const [answerKeyProgressText, setAnswerKeyProgressText] = useState<string>('');
+  const [answerKeyProgressPct, setAnswerKeyProgressPct] = useState<number>(0);
   const [answerKeyMatchCount, setAnswerKeyMatchCount] = useState<number>(0);
+  const [showKeyPreviewZoom, setShowKeyPreviewZoom] = useState<boolean>(false);
 
   // Import target settings
   const [targetExamId, setTargetExamId] = useState<string>('');
@@ -90,7 +94,11 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
     setItems([]);
     setPendingAnswerKeyMap(new Map());
     setAnswerKeyFileName('');
+    setAnswerKeyPreviewUrl('');
+    setAnswerKeyProgressText('');
+    setAnswerKeyProgressPct(0);
     setAnswerKeyMatchCount(0);
+    setShowKeyPreviewZoom(false);
     setBulkAnswerInput('');
     setZoomedItem(null);
     setTargetExamId('');
@@ -127,17 +135,37 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
 
   const handleProcessAnswerKeyFile = async (file: File) => {
     if (!file) return;
-    if (!/\.(pdf|txt|csv)$/i.test(file.name) && file.type !== 'application/pdf' && !file.type.startsWith('text/')) {
-      showToast('Please choose a .pdf, .txt, or .csv Answer Key file.', 'error');
+    const isValid =
+      /\.(pdf|png|jpe?g|webp|gif|bmp|txt|csv)$/i.test(file.name) ||
+      file.type === 'application/pdf' ||
+      file.type.startsWith('image/') ||
+      file.type.startsWith('text/');
+    if (!isValid) {
+      showToast('Please choose an Image (PNG/JPG/WebP), PDF, TXT, or CSV Answer Key file.', 'error');
       return;
     }
 
     setIsReadingKey(true);
+    setAnswerKeyProgressPct(5);
+    setAnswerKeyProgressText(`Opening "${file.name}"...`);
     try {
-      const { answers, count, fileName } = await extractAnswerKeyFromFile(file);
+      const { answers, count, fileName, previewUrl, usedOcr } = await extractAnswerKeyFromFile(
+        file,
+        (status, pct) => {
+          setAnswerKeyProgressText(status);
+          setAnswerKeyProgressPct(pct);
+        }
+      );
+
+      if (previewUrl) {
+        setAnswerKeyPreviewUrl(previewUrl);
+      } else {
+        setAnswerKeyPreviewUrl('');
+      }
+
       if (count === 0) {
         showToast(
-          `No answers found in "${fileName}". Try pasting keys like "1.B 2.D 3.A" directly.`,
+          `No answers detected in "${fileName}". Try a clearer photo/scan or paste keys like "1.B 2.D 3.A".`,
           'error'
         );
         return;
@@ -151,7 +179,7 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
         setItems(merged);
         setAnswerKeyMatchCount(matched);
         showToast(
-          `Synced ${matched}/${items.length} answers from "${fileName}"!`
+          `Synced ${matched}/${items.length} answers from "${fileName}"${usedOcr ? ' (image scanned)' : ''}!`
         );
       } else {
         setAnswerKeyMatchCount(count);
@@ -169,13 +197,17 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
       );
     } finally {
       setIsReadingKey(false);
+      setAnswerKeyProgressText('');
+      setAnswerKeyProgressPct(0);
     }
   };
 
   const handleClearAnswerKey = () => {
     setPendingAnswerKeyMap(new Map());
     setAnswerKeyFileName('');
+    setAnswerKeyPreviewUrl('');
     setAnswerKeyMatchCount(0);
+    setShowKeyPreviewZoom(false);
   };
 
   const handleProcessPdfFile = async (file: File) => {
@@ -491,7 +523,7 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
           <input
             ref={answerKeyInputRef}
             type="file"
-            accept=".pdf,application/pdf,.txt,.csv,text/plain,text/csv"
+            accept="image/*,.pdf,application/pdf,.txt,.csv,text/plain,text/csv"
             className="hidden"
             onChange={e => {
               const f = e.target.files?.[0];
@@ -578,27 +610,58 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                 }`}
               >
                 {isReadingKey ? (
-                  <Loader2 className="w-7 h-7 text-emerald-600 animate-spin" />
+                  <div className="space-y-2 w-full max-w-[230px]">
+                    <Loader2 className="w-7 h-7 text-emerald-600 animate-spin mx-auto" />
+                    <div className="text-[11px] font-bold text-emerald-800">
+                      {answerKeyProgressText || 'Reading answer key...'}
+                    </div>
+                    <div className="h-1.5 w-full bg-emerald-100 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-600 transition-all duration-300"
+                        style={{ width: `${Math.max(8, answerKeyProgressPct)}%` }}
+                      />
+                    </div>
+                  </div>
                 ) : answerKeyFileName ? (
-                  <FileCheck2 className="w-7 h-7 text-emerald-600" />
-                ) : (
-                  <KeyRound className="w-7 h-7 text-slate-500" />
-                )}
-                <div className="text-sm font-bold text-slate-900">
-                  2. Answer Key{' '}
-                  <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 ml-1">
-                    Optional
-                  </span>
-                </div>
-                {answerKeyFileName ? (
-                  <div className="space-y-1.5">
+                  <div className="space-y-1.5 flex flex-col items-center">
+                    {answerKeyPreviewUrl ? (
+                      <img
+                        src={answerKeyPreviewUrl}
+                        alt="Answer key preview"
+                        onClick={e => {
+                          e.stopPropagation();
+                          setShowKeyPreviewZoom(true);
+                        }}
+                        className="w-24 h-16 object-cover rounded-lg border border-emerald-300 shadow-sm cursor-zoom-in"
+                      />
+                    ) : (
+                      <FileCheck2 className="w-7 h-7 text-emerald-600" />
+                    )}
+                    <div className="text-sm font-bold text-slate-900">
+                      2. Answer Key{' '}
+                      <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-emerald-600 text-white ml-1">
+                        Ready
+                      </span>
+                    </div>
                     <div className="text-[11px] font-bold text-emerald-800 break-all">
                       {answerKeyFileName}
                     </div>
                     <div className="inline-block px-2 py-0.5 rounded bg-emerald-600 text-white font-mono text-[10px] font-bold">
                       {pendingAnswerKeyMap.size} Answers Ready
                     </div>
-                    <div>
+                    <div className="flex items-center gap-3">
+                      {answerKeyPreviewUrl && (
+                        <button
+                          type="button"
+                          onClick={e => {
+                            e.stopPropagation();
+                            setShowKeyPreviewZoom(true);
+                          }}
+                          className="text-[11px] text-[#002FA7] font-semibold hover:underline cursor-pointer"
+                        >
+                          View Image
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={e => {
@@ -607,14 +670,23 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                         }}
                         className="text-[11px] text-red-600 font-semibold hover:underline cursor-pointer"
                       >
-                        Remove Answer Key
+                        Remove
                       </button>
                     </div>
                   </div>
                 ) : (
-                  <p className="text-[11px] text-slate-500 max-w-[230px]">
-                    Upload a separate Answer Key (<strong>PDF, TXT, or CSV</strong>) to auto-sync answers — or skip and set answers after importing.
-                  </p>
+                  <>
+                    <KeyRound className="w-7 h-7 text-slate-500" />
+                    <div className="text-sm font-bold text-slate-900">
+                      2. Answer Key{' '}
+                      <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 ml-1">
+                        Optional
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 max-w-[235px]">
+                      Upload an <strong>Image (JPG, PNG, WebP) or PDF</strong> answer key (also supports TXT/CSV) to auto-sync answers — or skip and set later.
+                    </p>
+                  </>
                 )}
               </div>
             </div>
@@ -766,11 +838,30 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                     </span>
                     {answerKeyFileName ? (
                       <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-emerald-100 border border-emerald-300 text-emerald-900 text-[11px] font-semibold">
-                        <FileCheck2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                        {answerKeyPreviewUrl ? (
+                          <img
+                            src={answerKeyPreviewUrl}
+                            alt="Key"
+                            onClick={() => setShowKeyPreviewZoom(true)}
+                            className="w-5 h-5 object-cover rounded border border-emerald-300 cursor-zoom-in shrink-0"
+                            title="Click to view answer key image"
+                          />
+                        ) : (
+                          <FileCheck2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                        )}
                         <span className="truncate max-w-[180px]">{answerKeyFileName}</span>
                         <span className="font-mono text-[10px] font-bold text-emerald-700">
                           ({answerKeyMatchCount}/{items.length} synced)
                         </span>
+                        {answerKeyPreviewUrl && (
+                          <button
+                            type="button"
+                            onClick={() => setShowKeyPreviewZoom(true)}
+                            className="text-[#002FA7] hover:underline text-[10px] font-bold cursor-pointer"
+                          >
+                            View
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={handleClearAnswerKey}
@@ -782,7 +873,7 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                       </span>
                     ) : (
                       <span className="text-[11px] text-slate-500">
-                        Upload a separate Answer Key file or paste keys below
+                        Upload an Answer Key Image / PDF or paste keys below
                       </span>
                     )}
                   </div>
@@ -798,9 +889,24 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                     ) : (
                       <Upload className="w-3.5 h-3.5" />
                     )}
-                    <span>{answerKeyFileName ? 'Replace Answer Key' : 'Upload Answer Key PDF/TXT'}</span>
+                    <span>
+                      {isReadingKey
+                        ? answerKeyProgressText || 'Reading...'
+                        : answerKeyFileName
+                        ? 'Replace Answer Key'
+                        : 'Upload Answer Key Image / PDF'}
+                    </span>
                   </button>
                 </div>
+
+                {isReadingKey && (
+                  <div className="h-1.5 w-full bg-blue-100 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-600 transition-all duration-300"
+                      style={{ width: `${Math.max(8, answerKeyProgressPct)}%` }}
+                    />
+                  </div>
+                )}
 
                 <div className="flex flex-col sm:flex-row sm:items-center gap-2">
                   <input
@@ -1038,6 +1144,37 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
             <img
               src={zoomedItem.imageUrl}
               alt={`Question ${zoomedItem.questionNumber} enlarged`}
+              className="w-full h-auto max-h-[80vh] object-contain rounded border border-slate-200"
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Answer Key Image Zoom Modal */}
+      {showKeyPreviewZoom && answerKeyPreviewUrl && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-950/80 flex items-center justify-center p-4"
+          onClick={() => setShowKeyPreviewZoom(false)}
+        >
+          <div
+            className="bg-white rounded-xl max-w-4xl w-full p-3 space-y-2 shadow-2xl"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-1">
+              <span className="font-bold text-sm text-slate-900">
+                Answer Key Preview · {answerKeyFileName}
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowKeyPreviewZoom(false)}
+                className="p-1 rounded-md hover:bg-slate-100 text-slate-600 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <img
+              src={answerKeyPreviewUrl}
+              alt="Answer key enlarged preview"
               className="w-full h-auto max-h-[80vh] object-contain rounded border border-slate-200"
             />
           </div>

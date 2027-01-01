@@ -1130,26 +1130,248 @@ export const extractQuestionsFromPdf = async (
   };
 };
 
+const preprocessCanvasForOcr = (
+  source: HTMLImageElement | HTMLCanvasElement
+): HTMLCanvasElement => {
+  const srcW =
+    source instanceof HTMLImageElement ? source.naturalWidth || source.width : source.width;
+  const srcH =
+    source instanceof HTMLImageElement ? source.naturalHeight || source.height : source.height;
+
+  // Upscale smaller screenshots so digits/letters (1, 7, A, B, C, D) are crisp for Tesseract
+  let targetW = srcW;
+  if (srcW > 0 && srcW < 1400) {
+    targetW = Math.min(2200, Math.round(srcW * (1800 / srcW)));
+  } else if (srcW > 2400) {
+    targetW = 2400;
+  }
+  const scale = srcW > 0 ? targetW / srcW : 1;
+  const outW = Math.max(10, Math.round(srcW * scale));
+  const outH = Math.max(10, Math.round(srcH * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, outW, outH);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, 0, 0, outW, outH);
+
+  // Convert to high-contrast grayscale to eliminate table tints, paper shadows & JPEG noise
+  const imgData = ctx.getImageData(0, 0, outW, outH);
+  const d = imgData.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    let v = lum;
+    if (lum > 200) v = 255;
+    else if (lum < 120) v = Math.max(0, lum * 0.65);
+    else v = Math.round(((lum - 120) / 80) * 255);
+    d[i] = v;
+    d[i + 1] = v;
+    d[i + 2] = v;
+  }
+  ctx.putImageData(imgData, 0, 0);
+  return canvas;
+};
+
+const normalizeOcrAnswerLine = (raw: string): string => {
+  return raw
+    .replace(/[|¦│┃\[\]{}]/g, ' ')
+    .replace(/[—–−]/g, '-')
+    .replace(/[•·]/g, ' ')
+    .replace(/\b[lI](?=\s*[.):\-=,])/g, '1')
+    .replace(/(\d)[lI](?=\s*[.):\-=,])/g, '$11')
+    .replace(/\bO(?=\s*[.):\-=,])/gi, '0')
+    .replace(/\s+/g, ' ')
+    .trim();
+};
+
+/**
+ * Parse OCR text from Answer Key images / scanned PDFs.
+ * Supports:
+ *  - Multi-column rows: "1. A  11. C  21. B  31. D  41. A"
+ *  - Horizontal paired table rows:
+ *      Q.No: 1 2 3 4 5 6 7 8 9 10
+ *      Ans : A C B D A B C D A B
+ *  - Single-column tables: "1) B", "Q1 (A)", "21: 1120"
+ */
+export const parseOcrAnswerKeyText = (rawText: string): Map<number, string> => {
+  const out = new Map<number, string>();
+  const rawLines = (rawText || '')
+    .split(/\r?\n/)
+    .map(l => normalizeOcrAnswerLine(l))
+    .filter(Boolean);
+
+  // Strategy 1: Standard row-based single & multi-column answer key extraction
+  const lineObjs: TextLine[] = rawLines.map((text, i) => ({
+    y: i * 10,
+    minX: 0,
+    maxX: 500,
+    text,
+    items: [{ x: 0, y: i * 10, str: text }]
+  }));
+  parseAnswerKeyRowsFromLines(lineObjs, 0, out);
+
+  // Strategy 2: Horizontal paired table rows (e.g. row of question numbers followed by row of A/B/C/D)
+  for (let i = 0; i < rawLines.length - 1; i++) {
+    const cleanedQ = rawLines[i].replace(/^(?:q\.?\s*no\.?|que\.?|sr\.?\s*no\.?|question)\s*[:.\-]?\s*/i, '');
+    const qTokens = cleanedQ.split(/\s+/).filter(Boolean);
+    const allNums =
+      qTokens.length >= 4 &&
+      qTokens.every(t => /^\d{1,3}$/.test(t) && Number(t) >= 1 && Number(t) <= 300);
+    if (!allNums) continue;
+
+    const cleanedA = rawLines[i + 1].replace(/^(?:ans(?:wer)?\.?|key)\s*[:.\-]?\s*/i, '');
+    const aTokens = cleanedA
+      .split(/\s+/)
+      .map(t => t.replace(/^\(([A-Da-d])\)$/, '$1').replace(/[.,;:)]$/, ''))
+      .filter(Boolean);
+    const allValidAns =
+      aTokens.length >= 3 &&
+      aTokens.every(t => /^([A-Da-d]|-?\d+(?:\.\d+)?)$/.test(t));
+
+    if (allValidAns && Math.abs(qTokens.length - aTokens.length) <= 2) {
+      const pairCount = Math.min(qTokens.length, aTokens.length);
+      for (let k = 0; k < pairCount; k++) {
+        const qNum = Number(qTokens[k]);
+        const ans = aTokens[k];
+        if (!out.has(qNum)) {
+          out.set(qNum, /^[A-Da-d]$/.test(ans) ? ans.toUpperCase() : ans);
+        }
+      }
+      i++;
+    }
+  }
+
+  // Strategy 3: Permissive fallback for compact OCR pairs like "1A 2B 3C" or "Q1-B"
+  const compactRegex = /(?:^|\s)Q?\.?(\d{1,3})\s*[-.):=\s]?\s*\(?([A-Da-d])\)?(?=\s|$|[,;|])/g;
+  const compactMatches: { num: number; ans: string }[] = [];
+  let cm: RegExpExecArray | null;
+  const joined = rawLines.join(' ');
+  while ((cm = compactRegex.exec(joined)) !== null) {
+    const num = Number(cm[1]);
+    if (num >= 1 && num <= 300) {
+      compactMatches.push({ num, ans: cm[2].toUpperCase() });
+    }
+  }
+  if (compactMatches.length >= 3) {
+    for (const p of compactMatches) {
+      if (!out.has(p.num)) out.set(p.num, p.ans);
+    }
+  }
+
+  return out;
+};
+
+const runOcrOnCanvas = async (
+  canvas: HTMLCanvasElement,
+  onProgress?: (status: string, pct: number) => void,
+  label = 'answer key'
+): Promise<string> => {
+  const Tesseract = await import('tesseract.js');
+  const worker = await Tesseract.createWorker('eng', 1, {
+    logger: (m: { status?: string; progress?: number }) => {
+      if (m.status === 'recognizing text' && typeof m.progress === 'number') {
+        onProgress?.(`Reading ${label}...`, Math.round(15 + m.progress * 75));
+      } else if (m.status === 'loading language traineddata') {
+        onProgress?.(`Preparing text reader for ${label}...`, 10);
+      }
+    }
+  });
+
+  try {
+    await worker.setParameters({
+      tessedit_char_whitelist: '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz().,:-=|/ ',
+      preserve_interword_spaces: '1'
+    });
+    const first = await worker.recognize(canvas);
+    const firstText = first?.data?.text || '';
+    const firstParsed = parseOcrAnswerKeyText(firstText);
+    if (firstParsed.size >= 5) {
+      return firstText;
+    }
+
+    // Retry with sparse-text mode for wide multi-column grids / spaced screenshots
+    onProgress?.(`Re-scanning ${label} grid...`, 92);
+    await worker.setParameters({
+      tessedit_pageseg_mode: Tesseract.PSM.SPARSE_TEXT
+    });
+    const second = await worker.recognize(canvas);
+    return `${firstText}\n${second?.data?.text || ''}`;
+  } finally {
+    await worker.terminate();
+  }
+};
+
 /**
  * Extract an answer key map (questionNumber -> "A"|"B"|"C"|"D" or integer string)
- * from a standalone Answer Key PDF, TXT, or CSV file.
+ * from a standalone Answer Key PDF (vector OR scanned), Image (PNG/JPG/WebP), TXT, or CSV file.
  * Supports:
  *  - Single-column tables: "1. B", "Q1 (B)", "1) C", "1 - D", "21: 1120"
  *  - Multi-column answer grids: "1 A  11 C  21 B  31 D  41 A"
+ *  - Paired horizontal table rows (Q.No row above Ans row)
  *  - Sequential lists: "A, B, C, D, ..."
  */
 export const extractAnswerKeyFromFile = async (
-  file: File
-): Promise<{ answers: Map<number, string>; count: number; fileName: string }> => {
+  file: File,
+  onProgress?: (status: string, pct: number) => void
+): Promise<{
+  answers: Map<number, string>;
+  count: number;
+  fileName: string;
+  previewUrl?: string;
+  usedOcr?: boolean;
+}> => {
   const answers = new Map<number, string>();
   const isPdf = /\.pdf$/i.test(file.name) || file.type === 'application/pdf';
+  const isImage =
+    file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name);
+
+  if (isImage) {
+    onProgress?.('Loading answer key image...', 5);
+    const previewUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = reject;
+      el.src = previewUrl;
+    });
+    const prepCanvas = preprocessCanvasForOcr(img);
+    const ocrText = await runOcrOnCanvas(prepCanvas, onProgress, 'answer key image');
+    prepCanvas.width = 0;
+    prepCanvas.height = 0;
+
+    const parsed = parseOcrAnswerKeyText(ocrText);
+    onProgress?.('Done!', 100);
+    return {
+      answers: parsed,
+      count: parsed.size,
+      fileName: file.name,
+      previewUrl,
+      usedOcr: true
+    };
+  }
 
   if (!isPdf) {
     const rawText = await file.text();
     const parsed = parseMixedAnswerKeys(rawText, []);
-    return { answers: parsed, count: parsed.size, fileName: file.name };
+    const ocrExtra = parseOcrAnswerKeyText(rawText);
+    ocrExtra.forEach((v, k) => {
+      if (!parsed.has(k)) parsed.set(k, v);
+    });
+    return { answers: parsed, count: parsed.size, fileName: file.name, usedOcr: false };
   }
 
+  onProgress?.('Reading answer key PDF...', 15);
   const arrayBuffer = await file.arrayBuffer();
   const data = new Uint8Array(arrayBuffer);
   const pdfDoc = await pdfjsLib.getDocument({ data }).promise;
@@ -1173,9 +1395,65 @@ export const extractAnswerKeyFromFile = async (
     fallbackParsed.forEach((val, key) => {
       if (!answers.has(key)) answers.set(key, val);
     });
+    const ocrTextParsed = parseOcrAnswerKeyText(combined);
+    ocrTextParsed.forEach((val, key) => {
+      if (!answers.has(key)) answers.set(key, val);
+    });
   }
 
-  return { answers, count: answers.size, fileName: file.name };
+  // If the PDF is scanned / image-only (no selectable text), automatically run OCR on its pages!
+  if (answers.size < 3) {
+    let previewUrl: string | undefined;
+    for (let pageNum = 1; pageNum <= Math.min(pdfDoc.numPages, 4); pageNum++) {
+      onProgress?.(`Scanning PDF page ${pageNum} of ${pdfDoc.numPages}...`, 10);
+      const page = await pdfDoc.getPage(pageNum);
+      const vp = page.getViewport({ scale: 2.2 });
+      const rawCanvas = document.createElement('canvas');
+      rawCanvas.width = Math.ceil(vp.width);
+      rawCanvas.height = Math.ceil(vp.height);
+      const ctx = rawCanvas.getContext('2d');
+      if (!ctx) continue;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, rawCanvas.width, rawCanvas.height);
+      await page.render({ canvasContext: ctx, viewport: vp, canvas: rawCanvas }).promise;
+
+      if (pageNum === 1) {
+        try {
+          previewUrl = rawCanvas.toDataURL('image/webp', 0.8);
+        } catch {
+          previewUrl = undefined;
+        }
+      }
+
+      const prepCanvas = preprocessCanvasForOcr(rawCanvas);
+      rawCanvas.width = 0;
+      rawCanvas.height = 0;
+
+      const ocrText = await runOcrOnCanvas(
+        prepCanvas,
+        onProgress,
+        `answer key page ${pageNum}`
+      );
+      prepCanvas.width = 0;
+      prepCanvas.height = 0;
+
+      const parsedOcr = parseOcrAnswerKeyText(ocrText);
+      parsedOcr.forEach((val, key) => {
+        if (!answers.has(key)) answers.set(key, val);
+      });
+    }
+    onProgress?.('Done!', 100);
+    return {
+      answers,
+      count: answers.size,
+      fileName: file.name,
+      previewUrl,
+      usedOcr: true
+    };
+  }
+
+  onProgress?.('Done!', 100);
+  return { answers, count: answers.size, fileName: file.name, usedOcr: false };
 };
 
 /**
